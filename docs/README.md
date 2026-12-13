@@ -4,7 +4,7 @@
 | --- | --- |
 | 设计动机、分层、主要机制，以及与 ACP v1/v2 的对比 | [设计说明](protocol-overview.md) |
 | 如何编写客户端、使用 `AapSessionEngine`、选择传输层 | [SDK 使用指南](guide.md) |
-| 数据结构、25 个方法、流事件与错误码 | [协议规范 v0.1](../spec/v0.1/protocol.md) |
+| 数据结构、标准方法、流事件与错误码 | [协议规范 v0.1](../spec/v0.1/protocol.md) |
 | 服务端、适配器与客户端需要满足的 8 条不变量 | [不变量 v0.1](../spec/v0.1/invariants.md) |
 | `stdio`、`WebSocket`、`HTTP + SSE` 与 `MeshCall` 的帧格式 | [传输绑定 v0.1](../spec/v0.1/transports.md) |
 | 机器可读的 JSON Schema（Draft 2020-12） | [`spec/v0.1/schema.json`](../spec/v0.1/schema.json) |

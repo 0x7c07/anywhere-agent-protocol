@@ -173,6 +173,11 @@ AAP 将高频生命周期操作定义为强类型一元方法，同时通过声�
 | `interactions` | `Interaction[]` | 是 | 当前所有活跃交互与控制挂件（含从子 `Slot` 冒泡的条目） |
 | `slots` | `SlotSummary[]` | 是 | 二级多态槽位的轻量摘要列表 |
 
+客户端可以按需减少列表和快照中的内容。省略这些参数时返回完整目录和全部槽位摘要。
+
+- `sessions.get_sessions` 和 `sessions.watch_sessions` 接受 `summary_only: true`。此时 `selections`、`commands`、`actions` 均为空数组，可通过 `sessions.get_session` 读取完整会话信息。
+- `sessions.get_snapshot` 和 `sessions.watch` 接受 `include_commands: false` 和 `slot_kinds`。前者令 `session.commands` 为空数组，客户端可用 `sessions.get_commands` 单独读取命令。后者只保留指定类型的槽位摘要，传空数组时不返回槽位摘要。订阅的后续更新遵循相同的筛选条件。
+
 当用户向上滚动浏览更早历史时，客户端调用 `sessions.get_timeline({ session_id, slot_id?, epoch?, before_turn_seq?, max_turns })`，服务端返回 `TimelineSlice`：
 
 ```ts
@@ -274,7 +279,7 @@ interface TimelineSlice {
 | --- | --- | --- | --- |
 | `id` | `ID` | 是 | 交互实例唯一 ID（每轮新的门控请求分配独立 ID） |
 | `role` | `string` | 是 | 标准语义含 `"permission"`、`"question"`、`"plan_review"`、`"goal"`、`"external_action"` 及扩展角色 |
-| `blocking` | `boolean` | 是 | `true` 表示当前轮次或子槽位正等待用户决策；`false` 表示非阻塞常驻控制器（如运行中的 Goal 控制条） |
+| `blocking` | `boolean` | 是 | `true` 表示当前轮次或子槽位正在等待用户决策。`false` 表示任务可以继续，客户端仍应展示可稍后回答的问题或常驻控制器 |
 | `title` | `string` | 是 | 交互标题 |
 | `summary` | `string` | 否 | 上下文说明文本 |
 | `badge` | `{ label: string, tone?: Tone }` | 否 | 状态徽标（如 `"Running"`、`"Step 2/5"`） |
@@ -302,6 +307,8 @@ interface TimelineSlice {
 
 ### 8.1 槽位摘要（`SlotSummary`）
 
+客户端可以通过 `sessions.get_slots` 读取摘要列表，或通过 `sessions.watch_slots` 订阅列表及其变化。两者都接受可选的 `kinds` 数组，省略时包含全部类型，空数组表示不选取任何类型。读取或订阅单个槽位的完整内容仍使用 `sessions.get_slot` 或 `sessions.watch_slot`。
+
 包含 `{ id, kind, role, title, status, summary?, parent_turn_id?, parent_item_id?, capabilities?, updated_at, ext? }`：
 - `kind`：`"timeline" | "document" | "checklist" | "log"`；
 - `role`：`"subagent" | "task" | "plan" | "artifact"` 或扩展角色；
@@ -316,8 +323,10 @@ interface TimelineSlice {
 | --- | --- | --- |
 | `"timeline"` | `slot`, `epoch: string`, `turns: Turn[]`, `has_more: boolean` | 独立子代理（Subagent）对话时间线，复用与主会话完全一致的 `Turn` 归约与 `sessions.get_timeline({ session_id, slot_id })` 分页机制 |
 | `"document"` | `slot`, `mime_type: string`, `content: string` | Markdown 计划文档（Plan）或代码文本产物（Artifact），内容变更时推送完整文档快照 |
-| `"checklist"` | `slot`, `entries: { id, text, status: "pending" \| "in_progress" \| "completed" \| "skipped" }[]` | 结构化执行步骤或任务清单 |
+| `"checklist"` | `slot`, `entries: { id, text, status: "pending" \| "in_progress" \| "completed" \| "skipped" \| "failed" }[]` | 结构化执行步骤或任务清单 |
 | `"log"` | `slot`, `text: string`, `truncated?: boolean`, `exit_code?: integer` | 后台任务日志输出与进程退出码 |
+
+清单中单个步骤失败时，其状态为 `failed`。TypeScript 会话引擎在摘要的 `ext` 中提供已完成数 `aap/checklist_done` 和总数 `aap/checklist_total`。只有 `completed` 计入已完成数。存在执行中或失败的步骤时，摘要还会分别提供首个执行中步骤的文本 `aap/checklist_active` 和失败标记 `aap/checklist_failed: true`。
 
 当某个临时 `Slot` 生命周期结束并被移除时，服务端推送 `{ type: "slot_deleted", slot_id }` 事件。
 
@@ -325,7 +334,7 @@ interface TimelineSlice {
 
 ## 9. 标准方法总表与流事件定义
 
-### 9.1 方法总表（25 个标准方法）
+### 9.1 方法总表（28 个标准方法）
 
 | 方法名 | 形状 | 只读 | 幂等 | 请求参数 | 返回或流事件类型 |
 | --- | --- | --- | --- | --- | --- |
@@ -333,8 +342,8 @@ interface TimelineSlice {
 | `agents.watch_agents` | Stream | 是 | 是 | `{}` | `AgentsWatchEvent` |
 | `agents.authenticate` | Unary | 否 | 否 | `{ agent?, method_id, input? }` | `AuthenticateResult` |
 | `agents.inspect_context` | Unary | 是 | 是 | `{ agent?, cwd?, draft_selections? }` | `InspectContextResponse` |
-| `sessions.get_sessions` | Unary | 是 | 是 | `{ agent?, cwd?, cursor?, limit? }` | `{ sessions: Session[], next_cursor? }` |
-| `sessions.watch_sessions` | Stream | 是 | 是 | `{ agent?, cwd? }` | `SessionsWatchEvent` |
+| `sessions.get_sessions` | Unary | 是 | 是 | `{ agent?, cwd?, cursor?, limit?, summary_only? }` | `{ sessions: Session[], next_cursor? }` |
+| `sessions.watch_sessions` | Stream | 是 | 是 | `{ agent?, cwd?, summary_only? }` | `SessionsWatchEvent` |
 | `sessions.get_session` | Unary | 是 | 是 | `{ session_id }` | `{ session: Session }` |
 | `sessions.create` | Unary | 否 | 是（凭 `client_request_id`） | `{ client_request_id?, agent?, cwd?, title?, selections?, initial_send?, ext? }` | `{ session: Session, send_result?: SendResult }` |
 | `sessions.rename` | Unary | 否 | 是 | `{ session_id, title }` | `{ session: Session }` |
@@ -342,9 +351,9 @@ interface TimelineSlice {
 | `sessions.fork` | Unary | 否 | 否 | `{ session_id, upto_turn_id?, title? }` | `{ session: Session }` |
 | `sessions.rewind` | Unary | 否 | 否 | `{ session_id, after_turn_id: ID \| null, mode? }` | `{ epoch: string }` |
 | `sessions.run_action` | Unary | 否 | 否 | `{ session_id, action_id, input? }` | `{ session?, created_session?, deleted?, notice? }` |
-| `sessions.get_snapshot` | Unary | 是 | 是 | `{ session_id, max_turns? }` | `Snapshot` |
+| `sessions.get_snapshot` | Unary | 是 | 是 | `{ session_id, max_turns?, include_commands?, slot_kinds?: SlotKind[] }` | `Snapshot` |
 | `sessions.get_timeline` | Unary | 是 | 是 | `{ session_id, slot_id?, epoch?, before_turn_seq?, max_turns }` | `TimelineSlice` |
-| `sessions.watch` | Stream | 是 | 是 | `{ session_id, max_turns? }` | `WatchEvent` |
+| `sessions.watch` | Stream | 是 | 是 | `{ session_id, max_turns?, include_commands?, slot_kinds?: SlotKind[] }` | `WatchEvent` |
 | `sessions.send` | Unary | 否 | 是（凭 `client_msg_id`） | `{ session_id, slot_id?, client_msg_id, parts, command?, delivery? }` | `SendResult` |
 | `sessions.cancel_queued` | Unary | 否 | 是 | `{ session_id, queue_id }` | `{ ok: true }` |
 | `sessions.promote_queued` | Unary | 否 | 否 | `{ session_id, queue_id, mode: "steer" \| "interrupt_and_send" }` | `SendResult` |
@@ -352,6 +361,9 @@ interface TimelineSlice {
 | `sessions.set_selections` | Unary | 否 | 是 | `{ session_id, values }` | `{ selections: Selection[] }` |
 | `sessions.run_command` | Unary | 否 | 否 | `{ session_id, command_id, args? }` | `{ notice?: string }` |
 | `sessions.interact` | Unary | 否 | 否 | `{ session_id, interaction_id, action_id, input? }` | `{ resolved: boolean }` |
+| `sessions.get_commands` | Unary | 是 | 是 | `{ session_id }` | `{ commands: Command[] }` |
+| `sessions.get_slots` | Unary | 是 | 是 | `{ session_id, kinds?: SlotKind[] }` | `{ slots: SlotSummary[] }` |
+| `sessions.watch_slots` | Stream | 是 | 是 | `{ session_id, kinds?: SlotKind[] }` | `SlotsWatchEvent` |
 | `sessions.get_slot` | Unary | 是 | 是 | `{ session_id, slot_id, max_turns? }` | `SlotSnapshot` |
 | `sessions.watch_slot` | Stream | 是 | 是 | `{ session_id, slot_id, max_turns? }` | `SlotWatchEvent` |
 
@@ -362,7 +374,7 @@ interface TimelineSlice {
 
 ### 9.2 服务端流事件表
 
-所有四个 `watch*` 流方法在建立订阅后的**第 1 帧固定发送对应的完整当前快照**，从而消除「先拉取快照再建立流订阅」之间的事件丢失窗口：
+所有 `watch*` 流方法在建立订阅后的**第 1 帧固定发送所选范围的完整当前快照**，从而消除「先拉取快照再建立流订阅」之间的事件丢失窗口。
 
 | 订阅方法 | 事件 `type` | 核心载荷字段 | 说明 |
 | --- | --- | --- | --- |
@@ -382,6 +394,9 @@ interface TimelineSlice {
 | `sessions.watch` | `interactions_upsert` | `interactions: Interaction[]` | 活跃交互列表整表更新 |
 | `sessions.watch` | `slot_summary_upsert` | `slot: SlotSummary` | 单个子槽位摘要更新 |
 | `sessions.watch` | `slot_deleted` | `slot_id: ID` | 子槽位已移除 |
+| `sessions.watch_slots` | `slots_snapshot` | `slots: SlotSummary[]` | 订阅建立首帧必发，包含符合筛选条件的全部摘要 |
+| `sessions.watch_slots` | `slot_summary_upsert` | `slot: SlotSummary` | 新增或更新单个槽位摘要 |
+| `sessions.watch_slots` | `slot_deleted` | `slot_id: ID` | 槽位已移除 |
 | `sessions.watch_slot` | `slot_snapshot` | `snapshot: SlotSnapshot` | 订阅建立首帧必发；非 `timeline` 型槽位内容变更时亦发送此事件 |
 | `sessions.watch_slot` | `slot_summary_upsert` | `slot: SlotSummary` | 当前子槽位摘要更新 |
 | `sessions.watch_slot` | `turn_upsert` / `item_upsert` | 同 `sessions.watch` | `kind === "timeline"` 的子槽位在运行期推送 |
