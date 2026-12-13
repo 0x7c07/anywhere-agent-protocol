@@ -718,6 +718,54 @@ test("cold-open of genuinely nonexistent thread throws not_found", async () => {
   }
 });
 
+test("automatic compaction finishes while the turn runs, independently of later errors and other compactions", async (t) => {
+  const fake = new FakeRpc();
+  const threadId = "auto-compact";
+  const turnId = "long-turn";
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: threadId } });
+  fake.willRespond("turn/start", { turn: { id: turnId } });
+  const adapter = await CodexAdapter.connect({ rpc: fake });
+  t.after(() => adapter.close());
+  await adapter.createSession({ initial_send: { client_msg_id: cid(), parts: [{ type: "text", text: "Work" }] } }, {});
+  const compact = (id: string) => ({ threadId, turnId, item: { id, type: "contextCompaction" } });
+  const statuses = () => adapter.engine.getTurn(threadId, turnId)!.items
+    .filter((i) => i.type === "notice" && i.kind === "compaction").map((i) => i.ext?.["aap/status"]);
+  fake.push("item/started", compact("first"));
+  assert.deepEqual(statuses(), ["running"]);
+  fake.push("item/completed", compact("first"));
+  assert.deepEqual(statuses(), ["completed"]);
+  assert.equal(adapter.engine.getSession(threadId).status, "running");
+  fake.push("item/completed", { threadId, turnId, item: { id: "msg", type: "agentMessage", text: "Continuing" } });
+  fake.push("item/started", compact("second"));
+  fake.push("thread/compacted", { threadId, turnId });
+  assert.deepEqual(statuses(), ["completed", "completed"]);
+  fake.push("item/started", compact("last"));
+  fake.push("turn/completed", { threadId, turn: { id: turnId, status: "failed" } });
+  assert.deepEqual(statuses(), ["completed", "completed", "failed"]);
+});
+
+test("history preserves finished compactions in a still-running turn", async (t) => {
+  const fake = new FakeRpc();
+  const session_id = "history-compact";
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [] });
+  fake.willRespond("thread/read", { thread: { id: session_id, cwd: "/c", turns: [
+    { id: "long-turn", status: "inProgress", items: [
+      { type: "contextCompaction", id: "cmp", startedAtMs: 1000, completedAtMs: 2000 },
+    ] },
+  ] } });
+  const adapter = await CodexAdapter.connect({ rpc: fake });
+  t.after(() => adapter.close());
+  const snapshot = await adapter.getSnapshot({ session_id }, {});
+  assert.equal(snapshot.turns[0]?.status, "running");
+  assert.equal(snapshot.turns[0]?.items[0]?.ext?.["aap/status"], "completed");
+});
+
 test("exposes /compact command and runs thread/compact/start with running and completed compaction notices", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
@@ -766,6 +814,7 @@ test("exposes /compact command and runs thread/compact/start with running and co
     const during = await adapter.getSnapshot({ session_id: "t-compact" }, ctx);
     const runningNotice = during.turns[0]?.items.find((i) => i.type === "notice" && i.kind === "compaction");
     assert.ok(runningNotice, "running compaction notice must appear on item/started");
+    assert.equal(runningNotice.ext?.["aap/status"], "running");
     assert.equal(during.turns[0]?.status, "running");
 
     fake.push("thread/tokenUsage/updated", {
@@ -787,6 +836,7 @@ test("exposes /compact command and runs thread/compact/start with running and co
     assert.equal(done.turns[0]?.status, "completed");
     const notices = done.turns[0]!.items.filter((i) => i.type === "notice" && i.kind === "compaction");
     assert.equal(notices.length, 1, "thread/compacted must not duplicate the contextCompaction notice");
+    assert.equal(notices[0]?.ext?.["aap/status"], "completed");
     assert.deepEqual(notices[0]?.ext?.["aa/compaction"], { tokens_before: 96000, tokens_after: 14000 });
   } finally {
     await adapter.close();
@@ -812,6 +862,7 @@ test("handles legacy thread/compacted notification without contextCompaction ite
     assert.equal(snap.turns[0]?.status, "completed");
     const notice = snap.turns[0]?.items.find((i) => i.type === "notice" && i.kind === "compaction");
     assert.ok(notice);
+    assert.equal(notice.ext?.["aap/status"], "completed");
   } finally {
     await adapter.close();
   }
