@@ -163,9 +163,7 @@ export class AsyncQuestions {
         }
       }
     }
-    for (const open of this.engine.getInteractions(this.sessionId)) {
-      if (open.ext?.["codex/method"] === METHOD && !forms.has(open.id)) this.close(open.id);
-    }
+    // History may omit items (summary/notLoaded). Only a reply or an explicit dismissal closes a live form.
     for (const form of forms.values()) this.show(form);
   }
 

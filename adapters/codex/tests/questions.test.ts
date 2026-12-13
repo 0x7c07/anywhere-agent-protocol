@@ -51,6 +51,28 @@ test("isBlocking=false keeps the turn running and resolves via RPC without a new
   assert.equal(rpc.calls.filter((c) => c.method.startsWith("turn/")).length, 1);
 });
 
+test("a non-blocking request can still be answered via its original RPC after the turn ends", async (t) => {
+  const { rpc, adapter, snapshot } = await setup(t);
+  const response = rpc.serverRequest("item/tool/requestUserInput", { ...request, isBlocking: false });
+  const id = snapshot().interactions[0]!.id;
+  rpc.push("turn/completed", { ...turn, turn: { id: turn.turnId, status: "completed" } });
+  assert.equal(snapshot().session.status, "idle");
+  assert.deepEqual(snapshot().interactions.map((q) => q.id), [id]);
+  await adapter.interact({ session_id, interaction_id: id, action_id: "submit", input: { lang: "Rust" } }, {});
+  assert.deepEqual(await response, { answers: { lang: { answers: ["Rust"] } } });
+  assert.deepEqual(snapshot().interactions, []);
+  assert.equal(rpc.calls.filter((c) => c.method.startsWith("turn/")).length, 1);
+});
+
+test("closing the thread retires outstanding non-blocking RPCs", async (t) => {
+  const { rpc, snapshot } = await setup(t);
+  const response = rpc.serverRequest("item/tool/requestUserInput", { ...request, isBlocking: false });
+  rpc.push("turn/completed", { ...turn, turn: { id: turn.turnId, status: "completed" } });
+  rpc.push("thread/closed", { threadId: session_id });
+  assert.deepEqual(snapshot().interactions, []);
+  assert.deepEqual(await response, { answers: {} });
+});
+
 test("serverRequest/resolved removes only the matching RPC prompt", async (t) => {
   const { rpc, snapshot } = await setup(t);
   const response = rpc.serverRequest("item/tool/requestUserInput", { ...request, isBlocking: false });
@@ -79,6 +101,7 @@ const reply = { type: "userMessage", id: "reply", content: [{ type: "text", text
 test("async questions stay answerable while Codex runs, and concurrent replies steer exactly once", async (t) => {
   const { rpc, adapter, snapshot } = await setup(t);
   rpc.push("item/started", { ...turn, item: message });
+  assert.equal(snapshot().interactions.length, 1);
   rpc.push("item/completed", { ...turn, item: message });
   rpc.push("item/completed", { ...turn, item: message });
   assert.equal(snapshot().interactions.length, 1);
@@ -116,6 +139,18 @@ test("async questions stay answerable while Codex runs, and concurrent replies s
   assert.doesNotMatch(JSON.stringify(snapshot().turns), /send_user_message_question_reply/);
   assert.match(JSON.stringify(snapshot().turns), /试验库/);
   await assert.rejects(adapter.interact(submit, {}), { code: "interaction_closed" });
+});
+
+test("a question in the final turn payload stays visible across partial history refreshes", async (t) => {
+  const { rpc, adapter, snapshot } = await setup(t);
+  rpc.push("turn/completed", { ...turn, turn: { id: turn.turnId, status: "completed", items: [message] } });
+  assert.deepEqual(snapshot().interactions.map((q) => q.item_id), [message.id]);
+  for (const itemsView of ["notLoaded", "summary"]) {
+    const turns = [{ id: turn.turnId, status: "completed", itemsView, items: [] }];
+    rpc.willRespond("thread/read", { thread: { id: session_id, turns } });
+    await adapter.runSessionAction({ session_id, action_id: "reload" }, {});
+    assert.deepEqual(snapshot().interactions.map((q) => q.item_id), [message.id]);
+  }
 });
 
 test("an async question outlives its turn, a failed send can be retried and a late answer starts a new turn", async (t) => {

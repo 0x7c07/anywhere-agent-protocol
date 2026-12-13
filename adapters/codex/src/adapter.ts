@@ -254,6 +254,7 @@ export class CodexAdapter implements AapHandler {
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
       for (const st of this.states.values()) st.resumed = false;
+      this.cancelPending();
       this.syncAgentDescriptor(reason);
       if (this.closed) return;
       try {
@@ -353,12 +354,13 @@ export class CodexAdapter implements AapHandler {
     return { decision: "cancel" };
   }
 
-  /** Answers every request still waiting for the user, so the app-server does not hang on a finished turn. */
-  protected cancelPending(st: SessionState): void {
+  /** A non-blocking RPC remains answerable until Codex resolves it or the thread closes. */
+  protected cancelPending(sessionId?: ID, scope: "turn" | "thread" = "thread"): void {
     for (const [id, p] of [...this.pending.entries()]) {
-      if (p.sessionId !== st.id) continue;
+      if (sessionId !== undefined && p.sessionId !== sessionId) continue;
+      if (scope === "turn" && p.method === "item/tool/requestUserInput" && p.params.isBlocking === false) continue;
       try {
-        this.engine.closeInteraction(st.id, id);
+        this.engine.closeInteraction(p.sessionId, id);
       } catch {
         // Already closed.
       }
@@ -658,7 +660,9 @@ export class CodexAdapter implements AapHandler {
         return;
       case "item/started":
       case "item/completed":
-        if (method === "item/completed") st.questions.observe(p.item, p.turnId ?? st.turn?.id);
+        if (p.item?.type === "agentMessage" || method === "item/completed") {
+          st.questions.observe(p.item, p.turnId ?? st.turn?.id);
+        }
         this.onItem(st, String(p.turnId ?? st.turn?.id ?? ""), p.item, method === "item/completed");
         return;
       case "item/agentMessage/delta":
@@ -679,6 +683,7 @@ export class CodexAdapter implements AapHandler {
         return;
       case "thread/closed":
         st.resumed = false;
+        this.cancelPending(st.id);
         if (st.turn) {
           this.flush();
           this.finishTurn(
@@ -845,6 +850,7 @@ export class CodexAdapter implements AapHandler {
 
   protected onTurnCompleted(st: SessionState, turn: any): void {
     this.flush();
+    for (const item of turn?.items ?? []) st.questions.observe(item, turn.id);
     if (!st.turn) return;
     const status = String(turn?.status ?? "completed");
     if (status === "failed") {
@@ -1548,6 +1554,7 @@ export class CodexAdapter implements AapHandler {
         if (!isRolloutMissingError(err)) throw err;
       }
     }
+    this.cancelPending(st.id);
     this.states.delete(st.id);
     this.engine.deleteSession(st.id);
     return { ok: true };
@@ -1636,6 +1643,7 @@ export class CodexAdapter implements AapHandler {
           if (!isRolloutMissingError(err)) throw err;
         }
       }
+      this.cancelPending(st.id);
       this.states.delete(st.id);
       this.engine.deleteSession(st.id);
       return { deleted: true, notice: "Conversation archived" };
@@ -2350,7 +2358,7 @@ export class CodexAdapter implements AapHandler {
     st.compacting = false;
     const tokensBefore = st.pendingCompactTokensBefore;
     st.pendingCompactTokensBefore = undefined;
-    this.cancelPending(st);
+    this.cancelPending(st.id, "turn");
     const turn = this.engine.getTurn(st.id, active.id);
     if (turn) {
       const tokensAfter = status === "completed" ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
