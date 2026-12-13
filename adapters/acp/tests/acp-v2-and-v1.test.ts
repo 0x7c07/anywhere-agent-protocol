@@ -334,7 +334,7 @@ test("ACP v2 Adapter: initialize, resume replay, FS path attachment, Plan Slots,
           });
         }
       }
-      if (view?.turns[0]?.status === "completed") {
+      if (view?.turns[0]?.status === "completed" && view.session.status === "idle") {
         watchAc.abort();
       }
     }
@@ -888,7 +888,7 @@ test("ACP v2 Wire Compatibility: methodId, session.title, configId/boolean toggl
         assert.equal(sr.outcome, "steered");
         steerItemId = sr.item_id;
       }
-      if (view?.turns[0]?.status === "completed") {
+      if (view?.turns[0]?.status === "completed" && view.session.status === "idle") {
         watchAc.abort();
       }
     }

@@ -35,6 +35,7 @@ import {
   type SlotsWatchEvent,
   type SlotWatchEvent,
   type Snapshot,
+  type TimelineItem,
   type TimelineSlice,
   type Turn,
   type UsageSummary,
@@ -420,6 +421,16 @@ function nativeMessageId(update: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+const STREAM_FLUSH_INTERVAL_MS = 40;
+
+interface PendingDeltaItem {
+  sessionId: ID;
+  turnId: ID;
+  slotId?: ID;
+  item: TimelineItem;
+  silent: boolean;
+}
+
 function pickUniqueTurnItemId(
   hasId: (id: string) => boolean,
   preferredId: string | undefined,
@@ -471,6 +482,8 @@ export class AgyAgentAdapter implements AapHandler {
   protected refreshing: Promise<void> | null = null;
   protected refreshingIncludesServer = false;
   protected closed = false;
+  protected readonly pendingDeltas = new Map<string, PendingDeltaItem>();
+  protected flushTimer: NodeJS.Timeout | null = null;
 
   protected constructor(protected readonly options: AgyAdapterOptions) {
     this.agentId = options.agentId ?? "antigravity";
@@ -578,8 +591,96 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   async close(): Promise<void> {
+    this.flushPendingDeltas();
+    this.discardPendingDeltas();
     this.closed = true;
     await this.pool.close();
+  }
+
+  // ── Streaming Delta Batching ─────────────────────────────────────────────────────────────────
+
+  protected deltaKey(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): string {
+    return `${sessionId}\u0000${slotId ?? ""}\u0000${turnId}\u0000${itemId}`;
+  }
+
+  protected getTurnItem(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): TimelineItem | undefined {
+    const pending = this.pendingDeltas.get(this.deltaKey(sessionId, turnId, itemId, slotId));
+    if (pending) return pending.item;
+    return this.engine.getItem(sessionId, turnId, itemId, slotId);
+  }
+
+  protected hasTurnItem(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): boolean {
+    if (this.pendingDeltas.has(this.deltaKey(sessionId, turnId, itemId, slotId))) return true;
+    return this.engine.hasItem(sessionId, turnId, itemId, slotId);
+  }
+
+  protected scheduleFlush(): void {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => this.flushPendingDeltas(), STREAM_FLUSH_INTERVAL_MS);
+    this.flushTimer.unref?.();
+  }
+
+  protected queueDeltaItem(
+    sessionId: ID,
+    turnId: ID,
+    item: TimelineItem,
+    options?: { slotId?: ID; silent?: boolean },
+  ): void {
+    const silent = Boolean(options?.silent);
+    const key = this.deltaKey(sessionId, turnId, item.id, options?.slotId);
+    const prev = this.pendingDeltas.get(key);
+    this.pendingDeltas.set(key, {
+      sessionId,
+      turnId,
+      slotId: options?.slotId,
+      item,
+      // If any buffered update was live (non-silent), keep it live on flush.
+      silent: prev ? prev.silent && silent : silent,
+    });
+    if (!silent) {
+      this.scheduleFlush();
+    }
+  }
+
+  protected flushPendingDeltas(sessionId?: ID, slotId?: ID): void {
+    if (sessionId === undefined && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.pendingDeltas.size > 0) {
+      for (const [key, entry] of [...this.pendingDeltas.entries()]) {
+        if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
+        if (slotId !== undefined && entry.slotId !== slotId) continue;
+        this.pendingDeltas.delete(key);
+        if (!this.engine.hasSession(entry.sessionId)) continue;
+        try {
+          this.engine.upsertItem(entry.sessionId, entry.turnId, entry.item, {
+            ...(entry.slotId ? { slotId: entry.slotId } : {}),
+            ...(entry.silent ? { silent: true } : {}),
+          });
+        } catch {
+          // Turn or slot was reset/deleted before flush.
+        }
+      }
+    }
+    if (this.pendingDeltas.size === 0 && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  protected discardPendingDeltas(sessionId?: ID): void {
+    if (sessionId === undefined) {
+      this.pendingDeltas.clear();
+    } else {
+      for (const [key, entry] of this.pendingDeltas.entries()) {
+        if (entry.sessionId === sessionId) this.pendingDeltas.delete(key);
+      }
+    }
+    if (this.pendingDeltas.size === 0 && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
   }
 
   protected handlePrimaryExit(reason: string): void {
@@ -1118,6 +1219,7 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected removeManagedSession(sessionId: ID): void {
+    this.discardPendingDeltas(sessionId);
     const st = this.managedSessions.get(sessionId);
     if (st) this.disposeSlotWatcher(st);
     this.managedSessions.delete(sessionId);
@@ -1464,6 +1566,7 @@ export class AgyAgentAdapter implements AapHandler {
         break;
       }
       case "plan": {
+        this.flushPendingDeltas(st.sessionId, slotId);
         const planSlotId = "plan_default";
         this.engine.upsertChecklistSlot(
           st.sessionId,
@@ -1530,6 +1633,7 @@ export class AgyAgentAdapter implements AapHandler {
       case "compaction":
       case "context_compaction":
       case "checkpoint": {
+        this.flushPendingDeltas(st.sessionId, slotId);
         const acc = this.ensureTurnAccumulator(st, slotId);
         const noticeId = acc.compactionNoticeId ?? `cmp_${acc.turnId}`;
         const existing = this.engine.getItem(st.sessionId, acc.turnId, noticeId, slotId);
@@ -1586,12 +1690,13 @@ export class AgyAgentAdapter implements AapHandler {
     if (nativeId && acc.echoedUserMessageIds.has(nativeId)) return true;
     if (acc.pendingLiveUserEchoItemIds.length === 0) return false;
     const echoId = acc.pendingLiveUserEchoItemIds[0]!;
-    const item = this.engine.getItem(st.sessionId, acc.turnId, echoId);
+    const item = this.getTurnItem(st.sessionId, acc.turnId, echoId);
     if (!item || item.type !== "user") return false;
     if (nativeId) {
       acc.pendingLiveUserEchoItemIds.shift();
       acc.echoedUserMessageIds.add(nativeId);
       if (!item.stable_id) {
+        this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, echoId));
         this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, stable_id: nativeId });
       }
     }
@@ -1611,6 +1716,7 @@ export class AgyAgentAdapter implements AapHandler {
     // Split immediately after a replayed `/compact` user item so the next prompt is not fused into it.
     const isReplayAfterCompact = st.replaying && acc.itemCount === 1 && acc.firstUserIsCompact;
     if (!acc.hasNonUser && !distinct && !isReplayAfterCompact) return;
+    this.flushPendingDeltas(st.sessionId);
     const turn = this.engine.getTurn(st.sessionId, acc.turnId);
     if (!turn) return;
     const endedAt = new Date().toISOString();
@@ -1632,7 +1738,7 @@ export class AgyAgentAdapter implements AapHandler {
     part: ContentPart,
   ): void {
     const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
-    const existing = this.engine.getItem(st.sessionId, acc.turnId, targetId, slotId);
+    const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
     if (existing && existing.type === "user") {
       acc.activeUserItemId = targetId;
       const updated = {
@@ -1641,7 +1747,7 @@ export class AgyAgentAdapter implements AapHandler {
         parts: this.mergeParts(existing.parts, part),
       };
       if (acc.itemCount === 1) acc.firstUserIsCompact = isCompactUserItem(updated);
-      this.engine.upsertItem(st.sessionId, acc.turnId, updated, {
+      this.queueDeltaItem(st.sessionId, acc.turnId, updated, {
         slotId,
         ...(st.replaying ? { silent: true } : {}),
       });
@@ -1649,7 +1755,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
     const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
     const itemId = pickUniqueTurnItemId(
-      (id) => this.engine.hasItem(st.sessionId, acc.turnId, id, slotId),
+      (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
       targetId,
       `usr_${acc.turnId}`,
       seq,
@@ -1664,7 +1770,7 @@ export class AgyAgentAdapter implements AapHandler {
     };
     acc.itemCount += 1;
     if (acc.itemCount === 1) acc.firstUserIsCompact = isCompactUserItem(created);
-    this.engine.upsertItem(st.sessionId, acc.turnId, created, {
+    this.queueDeltaItem(st.sessionId, acc.turnId, created, {
       slotId,
       ...(st.replaying ? { silent: true } : {}),
     });
@@ -1678,9 +1784,9 @@ export class AgyAgentAdapter implements AapHandler {
     part: ContentPart,
   ): void {
     let itemId = nativeId ? acc.activeMessageByNativeId.get(nativeId) : acc.activeMessageItemId;
-    const existing = itemId ? this.engine.getItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
+    const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
     if (existing && existing.type === "message") {
-      this.engine.upsertItem(
+      this.queueDeltaItem(
         st.sessionId,
         acc.turnId,
         {
@@ -1694,7 +1800,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
     const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
     itemId = pickUniqueTurnItemId(
-      (id) => this.engine.hasItem(st.sessionId, acc.turnId, id, slotId),
+      (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
       nativeId,
       `msg_${acc.turnId}`,
       seq,
@@ -1703,7 +1809,7 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeMessageItemId = itemId;
     acc.itemCount += 1;
     acc.hasNonUser = true;
-    this.engine.upsertItem(
+    this.queueDeltaItem(
       st.sessionId,
       acc.turnId,
       {
@@ -1725,9 +1831,9 @@ export class AgyAgentAdapter implements AapHandler {
     text: string,
   ): void {
     let itemId = nativeId ? acc.activeThoughtByNativeId.get(nativeId) : acc.activeThoughtItemId;
-    const existing = itemId ? this.engine.getItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
+    const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
     if (existing && existing.type === "thinking") {
-      this.engine.upsertItem(
+      this.queueDeltaItem(
         st.sessionId,
         acc.turnId,
         {
@@ -1741,7 +1847,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
     const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
     itemId = pickUniqueTurnItemId(
-      (id) => this.engine.hasItem(st.sessionId, acc.turnId, id, slotId),
+      (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
       nativeId,
       `thk_${acc.turnId}`,
       seq,
@@ -1750,7 +1856,7 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeThoughtItemId = itemId;
     acc.itemCount += 1;
     acc.hasNonUser = true;
-    this.engine.upsertItem(
+    this.queueDeltaItem(
       st.sessionId,
       acc.turnId,
       {
@@ -1774,7 +1880,7 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeMessageItemId = undefined;
     acc.activeThoughtItemId = undefined;
     const mappedId = acc.activeToolByToolCallId.get(patch.toolCallId) ?? patch.toolCallId;
-    const existing = this.engine.getItem(st.sessionId, acc.turnId, mappedId, slotId);
+    const existing = this.getTurnItem(st.sessionId, acc.turnId, mappedId, slotId);
     const existingTool = existing?.type === "tool" ? existing : undefined;
     let seq: number;
     let itemId = mappedId;
@@ -1783,7 +1889,7 @@ export class AgyAgentAdapter implements AapHandler {
     } else {
       seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
       itemId = pickUniqueTurnItemId(
-        (id) => this.engine.hasItem(st.sessionId, acc.turnId, id, slotId),
+        (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
         patch.toolCallId,
         `tool_${acc.turnId}`,
         seq,
@@ -1793,13 +1899,30 @@ export class AgyAgentAdapter implements AapHandler {
       acc.hasNonUser = true;
     }
     const item = mergeAgyToolCallIntoItem(existingTool, patch, seq);
-    this.engine.upsertItem(
-      st.sessionId,
-      acc.turnId,
-      { ...item, id: itemId },
-      { slotId, ...(st.replaying ? { silent: true } : {}) },
-    );
-    if (!slotId && (isAgyUpdateStepsTool(patch.name) || isAgyUpdateStepsTool(item.title))) {
+    const isTodoTool = !slotId && (isAgyUpdateStepsTool(patch.name) || isAgyUpdateStepsTool(item.title));
+    const isIncrementalToolProgress =
+      !isTodoTool &&
+      existingTool !== undefined &&
+      item.status === existingTool.status &&
+      (item.status === "pending" || item.status === "in_progress");
+    if (isIncrementalToolProgress) {
+      this.queueDeltaItem(
+        st.sessionId,
+        acc.turnId,
+        { ...item, id: itemId },
+        { slotId, ...(st.replaying ? { silent: true } : {}) },
+      );
+    } else {
+      this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, itemId, slotId));
+      this.flushPendingDeltas(st.sessionId, slotId);
+      this.engine.upsertItem(
+        st.sessionId,
+        acc.turnId,
+        { ...item, id: itemId },
+        { slotId, ...(st.replaying ? { silent: true } : {}) },
+      );
+    }
+    if (isTodoTool) {
       const entries = parseAgyUpdateStepsInput(item.input);
       if (entries !== null) {
         this.upsertTodosChecklist(st, entries, { silent: st.replaying });
@@ -1883,6 +2006,7 @@ export class AgyAgentAdapter implements AapHandler {
     this.ensureSlotRef(st, slotId, title, "subagent");
 
     if (status !== "running") {
+      this.flushPendingDeltas(st.sessionId, slotId);
       const subAcc = st.subagentTurns.get(slotId);
       if (subAcc) {
         const subTurn = this.engine.getTurn(st.sessionId, subAcc.turnId, slotId);
@@ -2062,6 +2186,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.replaying = true;
     st.hydratingUpdatedAt = preservedUpdatedAt;
     this.engine.setLoadState(sessionId, { state: "loading" });
+    this.discardPendingDeltas(sessionId);
     this.engine.resetTimelineEpoch(sessionId, []);
     this.engine.deleteSlot(sessionId, "todos");
     st.activeTurn = null;
@@ -2133,6 +2258,7 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected finalizeReplayTurn(st: ManagedSessionState, preservedUpdatedAt: string): void {
+    this.flushPendingDeltas(st.sessionId);
     const acc = st.activeTurn;
     if (!acc) return;
     const turn = this.engine.getTurn(st.sessionId, acc.turnId);
@@ -2431,6 +2557,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.hydratedBrainSlots.clear();
     st.running = false;
     st.activePrompts.clear();
+    this.discardPendingDeltas(st.sessionId);
     this.engine.resetTimelineEpoch(st.sessionId, []);
     this.engine.setLoadState(st.sessionId, { state: "loading" });
     this.persistSessionHeader(st, undefined, "idle");
@@ -3163,6 +3290,7 @@ export class AgyAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<Snapshot> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(st.sessionId);
     return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -3174,6 +3302,7 @@ export class AgyAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<TimelineSlice> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(st.sessionId, params.slot_id);
     return this.engine.getTimeline({
       session_id: st.sessionId,
       ...(params.slot_id !== undefined ? { slot_id: params.slot_id } : {}),
@@ -3188,6 +3317,7 @@ export class AgyAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): AsyncIterable<WatchEvent> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(st.sessionId);
     this.startSlotWatcher(st);
     try {
       yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
@@ -3291,6 +3421,7 @@ export class AgyAgentAdapter implements AapHandler {
       throw new AapError("internal", "Antigravity ACP worker connection is closed", { retryable: true });
     }
     const turnId = acc.turnId;
+    this.flushPendingDeltas(st.sessionId);
     const itemId = `usr_${randomUUID()}`;
     const seq = this.engine.allocateItemSeq(st.sessionId, turnId);
     this.engine.upsertItem(st.sessionId, turnId, {
@@ -3419,6 +3550,7 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected finishTurn(st: ManagedSessionState, stopReason?: string): void {
+    this.flushPendingDeltas(st.sessionId);
     const acc = st.activeTurn;
     st.activeTurn = null;
     if (acc) {
@@ -3527,6 +3659,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.activePrompts.delete(promptKey);
     if (st.activeTurn?.turnId !== turnId) return;
     if (st.activePrompts.size > 0) return;
+    this.flushPendingDeltas(st.sessionId);
     const acc = st.activeTurn;
     st.activeTurn = null;
     const mapped = agyErrorToAapError(err);
@@ -3657,6 +3790,7 @@ export class AgyAgentAdapter implements AapHandler {
         // Connection already gone; the prompt promise rejects on its own.
       }
     }
+    this.flushPendingDeltas(st.sessionId);
     this.cancelPendingInteractions(st.sessionId);
     if (st.activeTurn) {
       const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
@@ -3794,6 +3928,7 @@ export class AgyAgentAdapter implements AapHandler {
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     await this.ensureBrainSlotHydrated(st, params.slot_id);
+    this.flushPendingDeltas(st.sessionId, params.slot_id);
     return this.engine.getSlotSnapshot(st.sessionId, params.slot_id, params.max_turns ?? 50);
   }
 
@@ -3803,6 +3938,7 @@ export class AgyAgentAdapter implements AapHandler {
   ): AsyncIterable<SlotWatchEvent> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     await this.ensureBrainSlotHydrated(st, params.slot_id);
+    this.flushPendingDeltas(st.sessionId, params.slot_id);
     this.startSlotWatcher(st);
     try {
       yield* this.engine.watchSlot(st.sessionId, params.slot_id, params.max_turns ?? 50, ctx.signal);
@@ -3880,6 +4016,7 @@ export class AgyAgentAdapter implements AapHandler {
         if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
       }
 
+      this.flushPendingDeltas(targetSessionId);
       const interactionId = `perm_${randomUUID()}`;
       const interaction = mapPermissionRequestToInteraction(interactionId, req, {
         ...(slotId ? { slotId } : {}),
@@ -3934,6 +4071,7 @@ export class AgyAgentAdapter implements AapHandler {
       const st = this.managedSessions.get(targetSessionId);
       if (!st) return { action: "cancel" };
 
+      this.flushPendingDeltas(targetSessionId);
       const interactionId = req.elicitationId?.trim() || `elic_${randomUUID()}`;
       const interaction = mapElicitationToInteraction(interactionId, req, {
         ...(slotId ? { slotId } : {}),

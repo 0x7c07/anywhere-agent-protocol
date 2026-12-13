@@ -1,3 +1,4 @@
+import { CoalescingWatchQueue, eventCoalesceKey } from "../coalescing.js";
 import { AapError, type RpcErrorShape } from "../errors.js";
 import { dispatchStream, dispatchUnary, type AapHandler, type AapTransportClient, type CallOptions } from "../protocol.js";
 
@@ -22,42 +23,6 @@ export interface FramePeer {
   onDrain?(listener: () => void): void;
   onClose(listener: () => void): void;
   close(): Promise<void>;
-}
-
-/**
- * Computes a coalescing key for replaceable AAP WatchEvents so slow consumers overwrite stale frames by ID
- * instead of queuing unbounded obsolete item updates in memory.
- */
-function eventCoalesceKey(data: unknown): string | null {
-  if (!data || typeof data !== "object") return null;
-  const ev = data as Record<string, unknown>;
-  switch (ev.type) {
-    case "item_upsert": {
-      const item = ev.item as Record<string, unknown> | undefined;
-      if (typeof ev.turn_id === "string" && item && typeof item.id === "string") {
-        return JSON.stringify(["item", ev.turn_id, item.id]);
-      }
-      return null;
-    }
-    case "turn_upsert": {
-      const turn = ev.turn as Record<string, unknown> | undefined;
-      return turn && typeof turn.id === "string" ? `turn:${turn.id}` : null;
-    }
-    case "session_upsert": {
-      const session = ev.session as Record<string, unknown> | undefined;
-      return session && typeof session.id === "string" ? `session:${session.id}` : "session";
-    }
-    case "interactions_upsert":
-      return "interactions";
-    case "queued_upsert":
-      return "queued";
-    case "slot_summary_upsert": {
-      const slot = ev.slot as Record<string, unknown> | undefined;
-      return slot && typeof slot.id === "string" ? `slot_summary:${slot.id}` : null;
-    }
-    default:
-      return null;
-  }
 }
 
 class SubscriptionCoalescingOutbox {
@@ -330,65 +295,27 @@ export class MultiplexedFrameClient implements AapTransportClient {
       throw new AapError("internal", "Transport connection is closed", { retryable: true });
     }
     const id = this.allocateId();
-    const buffer: TEv[] = [];
-    let waiter: ((res: IteratorResult<TEv>) => void) | null = null;
-    let waiterReject: ((err: Error) => void) | null = null;
-    let finished = false;
-    let terminalError: Error | undefined;
     let started = false;
-
     const sendCancel = () => {
       if (this.activeSubs.delete(id)) {
         if (!this.closed) {
           this.peer.send({ t: "cancel", id });
         }
       }
-      finished = true;
-      if (waiter) {
-        const w = waiter;
-        waiter = null;
-        waiterReject = null;
-        w({ value: undefined as unknown as TEv, done: true });
-      }
     };
-
-    if (options?.signal) {
-      if (options.signal.aborted) {
-        finished = true;
-      } else {
-        options.signal.addEventListener("abort", sendCancel, { once: true });
-      }
-    }
+    const queue = new CoalescingWatchQueue<TEv>({
+      onClose: sendCancel,
+    });
+    queue.observeAbort(options?.signal);
 
     const startIfNeeded = () => {
-      if (started || finished) return;
+      if (started || queue.isClosed) return;
       started = true;
       this.activeSubs.set(id, {
-        push: (val) => {
-          if (finished) return;
-          if (waiter) {
-            const w = waiter;
-            waiter = null;
-            waiterReject = null;
-            w({ value: val as TEv, done: false });
-          } else {
-            buffer.push(val as TEv);
-          }
-        },
+        push: (val) => queue.push(val as TEv),
         end: (err) => {
-          finished = true;
-          terminalError = err;
-          if (waiter) {
-            const w = waiter;
-            const wr = waiterReject;
-            waiter = null;
-            waiterReject = null;
-            if (err && wr) {
-              wr(err);
-            } else {
-              w({ value: undefined as unknown as TEv, done: true });
-            }
-          }
+          if (err) queue.fail(err);
+          else queue.close();
         },
       });
       this.peer.send({ t: "sub", id, method, params });
@@ -397,29 +324,7 @@ export class MultiplexedFrameClient implements AapTransportClient {
     return {
       [Symbol.asyncIterator](): AsyncIterator<TEv> {
         startIfNeeded();
-        return {
-          next(): Promise<IteratorResult<TEv>> {
-            if (buffer.length > 0) {
-              return Promise.resolve({ value: buffer.shift()!, done: false });
-            }
-            if (terminalError) {
-              const err = terminalError;
-              terminalError = undefined;
-              return Promise.reject(err);
-            }
-            if (finished) {
-              return Promise.resolve({ value: undefined as unknown as TEv, done: true });
-            }
-            return new Promise<IteratorResult<TEv>>((resolve, reject) => {
-              waiter = resolve;
-              waiterReject = reject;
-            });
-          },
-          return(): Promise<IteratorResult<TEv>> {
-            sendCancel();
-            return Promise.resolve({ value: undefined as unknown as TEv, done: true });
-          },
-        };
+        return queue[Symbol.asyncIterator]();
       },
     };
   }
