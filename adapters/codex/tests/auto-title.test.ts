@@ -26,6 +26,35 @@ async function setup(t: TestContext, enabled = () => true, title?: string) {
   return { rpc, adapter, send, finish, calls, current };
 }
 
+test("completion in the same stdio batch as turn/start still finishes the first turn and generates one title", async (t) => {
+  const rpc = new FakeRpc();
+  rpc.willRespond("initialize", {});
+  rpc.willRespond("model/list", { data: [] });
+  rpc.willRespond("permissionProfile/list", { data: [] });
+  rpc.willRespond("thread/start", { thread: { id: "fast" } });
+  rpc.willRespond("thread/sample", { sourceTurnId: "one", text: "快速回复" });
+  rpc.willRespond("thread/read", { thread: { name: null } });
+  rpc.willRespond("thread/name/set", {});
+  const adapter = await CodexAdapter.connect({ rpc, shouldAutoTitle: () => true });
+  t.after(() => adapter.close());
+  await adapter.createSession({}, {});
+  let accept!: (value: unknown) => void;
+  rpc.willRespond("turn/start", new Promise((r) => { accept = r; }));
+  const sending = adapter.send({ session_id: "fast", client_msg_id: "msg", parts: [{ type: "text", text: "你好" }] }, {});
+  await setImmediate();
+  accept({ turn: { id: "one" } });
+  rpc.push("turn/started", { threadId: "fast", turn: { id: "one" } });
+  rpc.push("item/completed", { threadId: "fast", turnId: "one", item: { type: "agentMessage", id: "reply", text: "你好" } });
+  rpc.push("turn/completed", { threadId: "fast", turn: { id: "one", status: "completed" } });
+  await sending;
+  await setImmediate();
+  const snap = await adapter.getSnapshot({ session_id: "fast" }, {});
+  assert.equal(snap.session.status, "idle");
+  assert.equal(snap.session.title, "快速回复");
+  assert.deepEqual(snap.turns[0]?.items.map((i) => i.type), ["user", "message"]);
+  assert.equal(rpc.calls.filter((c) => c.method === "thread/sample").length, 1);
+});
+
 test("samples once on the original thread and saves a title without adding a turn or delaying the queue", async (t) => {
   const { rpc, adapter, finish, current, calls } = await setup(t);
   let resolve!: (value: unknown) => void;

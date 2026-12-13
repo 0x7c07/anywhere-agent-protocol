@@ -88,6 +88,8 @@ interface SessionState {
   id: ID;
   /** Only set at creation, never when loading history or forking. A rename clears it immediately. */
   autoTitle?: "pending" | "sampling";
+  /** Notifications can share a stdio read with the turn/start response, before its promise resumes. */
+  startingTurn?: Array<{ method: string; params: unknown }>;
   questions: AsyncQuestions;
   threadId: string;
   cwd: string;
@@ -650,6 +652,10 @@ export class CodexAdapter implements AapHandler {
     }
     const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
     if (!st) return;
+    if (st.startingTurn && (method.startsWith("turn/") || method.startsWith("item/") || method === "rawResponseItem/completed" || method === "error")) {
+      st.startingTurn.push({ method, params });
+      return;
+    }
     switch (method) {
       case "serverRequest/resolved":
         for (const [id, request] of this.pending) {
@@ -2240,6 +2246,22 @@ export class CodexAdapter implements AapHandler {
       st.exists = true;
       st.resumed = true;
     }
+    if (st.startingTurn) throw new AapError("busy", "A turn is starting", { retryable: true });
+    const early: NonNullable<SessionState["startingTurn"]> = [];
+    st.startingTurn = early;
+    try {
+      return await this.submitTurn(st, input, items);
+    } finally {
+      st.startingTurn = undefined;
+      for (const event of early) this.onNotification(event.method, event.params);
+    }
+  }
+
+  private async submitTurn(
+    st: SessionState,
+    input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">,
+    items: unknown[],
+  ): Promise<SendResult> {
     const res = await this.withResumedThread(st, () => {
       const activePolicy = this.policyFor(st.mode, st.cwd);
       return this.rpc.request<{ turn: { id: string } }>("turn/start", {
