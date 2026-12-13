@@ -1,0 +1,8 @@
+# 更新日志
+
+## 未发布
+
+- ACP、Antigravity、Claude Code 和 Codex 可以显示表单与外部授权请求，并在授权完成后关闭提示。（[#2](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/2)）
+- Antigravity 历史对话打开更快，宿主可以为新对话选择 CLI 或桌面端的数据目录。（[#3](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/3)、[#4](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/4)）
+- 客户端可以按需加载命令、单独订阅槽位摘要，并在清单里区分失败和跳过的步骤。（[#5](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/5)、[#6](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/6)）
+- 只读查看 Codex 历史对话时，侧边栏会保留原有的活跃时间排序。（[#7](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/7)）

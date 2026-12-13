@@ -180,7 +180,7 @@ yarn --cwd examples/meshcall start
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| `spec/v0.1` spec and JSON Schema | Done | 25 methods; schema exported from source as JSON Schema 2020-12 |
+| `spec/v0.1` spec and JSON Schema | Done | 28 methods, including on-demand commands and slot summary subscriptions. Checklist entries support the `failed` status. |
 | `@anywhere-labs/aap` | Done | Runtime validation, reducers such as `applyWatchEvent` / `mergeTimelineSlice`, `AapSessionEngine` |
 | `stdio` / `WebSocket` / `HTTP + SSE` transports | Done | Multiplexed frames, per-entity merging of pending frames for slow consumers, WebSocket ping and SSE heartbeat |
 | MeshCall binding | Done | Passes `MESHCALL_STRICT=1`; per-instance routing, error-code round-trip, `Noise_IK` encryption |

@@ -258,6 +258,89 @@ test("approval request becomes an interaction and answer resolves it", async () 
   }
 });
 
+test("mcpServer/elicitation/request maps form schemas (with oneOf + _other) and closes URL elicitations on complete", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t_elic" } });
+  fake.willRespond("turn/start", { turn: { id: "turn_elic" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/a" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/a" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "use mcp" }] }, ctx);
+
+    // 1. Form mode elicitation with oneOf + _other
+    const formPromise = fake.serverRequest("mcpServer/elicitation/request", {
+      threadId: "t_elic",
+      turnId: "turn_elic",
+      serverName: "github",
+      mode: "form",
+      message: "Choose target repository",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          repo: {
+            type: "string",
+            title: "Repository",
+            oneOf: [
+              { const: "a", title: "Alpha" },
+              { const: "b", title: "Beta" },
+            ],
+          },
+          repo_other: { type: "string", title: "Other" },
+        },
+      },
+    }) as Promise<{ action: string; content: Record<string, unknown> | null }>;
+
+    await new Promise((r) => setTimeout(r, 10));
+    const interactions = adapter.engine.getSnapshot(created.session.id).interactions;
+    assert.equal(interactions.length, 1);
+    const inter = interactions[0]!;
+    assert.equal(inter.role, "question");
+    const formAct = inter.actions.find((a) => a.kind === "form");
+    assert.ok(formAct && formAct.kind === "form");
+    assert.deepEqual(formAct.fields.map((f) => f.id), ["repo"]);
+    assert.equal(formAct.fields[0]?.input.type, "single_select");
+    if (formAct.fields[0]?.input.type === "single_select") {
+      assert.equal(formAct.fields[0].input.allow_custom, true);
+    }
+
+    await adapter.interact(
+      { session_id: created.session.id, interaction_id: inter.id, action_id: "accept", input: { repo: "Gamma" } },
+      ctx,
+    );
+    const formResult = await formPromise;
+    assert.equal(formResult.action, "accept");
+    assert.deepEqual(formResult.content, { repo_other: "Gamma" });
+
+    // 2. URL mode elicitation auto-closed via mcpServer/elicitation/complete
+    const urlPromise = fake.serverRequest("mcpServer/elicitation/request", {
+      threadId: "t_elic",
+      turnId: "turn_elic",
+      serverName: "oauth",
+      mode: "url",
+      elicitationId: "elic_url_codex_1",
+      url: "https://example.com/auth",
+      message: "Sign in to MCP server",
+    }) as Promise<{ action: string; content: unknown }>;
+
+    await new Promise((r) => setTimeout(r, 10));
+    const urlInteractions = adapter.engine.getSnapshot(created.session.id).interactions;
+    assert.equal(urlInteractions.length, 1);
+    assert.equal(urlInteractions[0]!.role, "external_action");
+    assert.ok(urlInteractions[0]!.actions.some((a) => a.kind === "open_url"));
+
+    fake.push("mcpServer/elicitation/complete", { elicitationId: "elic_url_codex_1" });
+    const urlResult = await urlPromise;
+    assert.equal(urlResult.action, "accept");
+    assert.equal(adapter.engine.getSnapshot(created.session.id).interactions.length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
 test("getSessions lists threads from thread/list", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
@@ -474,7 +557,55 @@ test("runSessionAction reload re-reads thread history when idle and rejects when
   }
 });
 
-test("cold-open watchSession/getSnapshot resolves unknown thread directly via thread/resume without prior getSessions", async () => {
+test("cold-open watchSession/getSnapshot resolves unknown thread read-only via thread/read without calling thread/resume", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }], defaultReasoningEffort: "low" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [], nextCursor: null });
+  fake.willRespond("thread/read", {
+    thread: {
+      id: "t-cold",
+      name: "Cold Thread",
+      cwd: "/cold",
+      model: "gpt-6.1-sol",
+      reasoningEffort: "high",
+      createdAt: 1700000000,
+      recencyAt: 1700000005,
+      updatedAt: 1797151849,
+      turns: [
+        {
+          id: "turn-cold-1",
+          status: "completed",
+          startedAt: 1700000001,
+          completedAt: 1700000002,
+          items: [
+            { id: "u-cold", type: "userMessage", content: [{ type: "text", text: "cold hi" }] },
+            { id: "m-cold", type: "agentMessage", text: "cold reply" },
+          ],
+        },
+      ],
+    },
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/default" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const snap = await adapter.getSnapshot({ session_id: "t-cold" }, ctx);
+    assert.equal(snap.session.id, "t-cold");
+    assert.equal(snap.session.title, "Cold Thread");
+    assert.equal(snap.session.updated_at, new Date(1700000005 * 1000).toISOString());
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.selections.find((s) => s.id === "model")?.value, "gpt-6.1-sol");
+    assert.equal(snap.session.selections.find((s) => s.id === "effort")?.value, "high");
+    // Read-only cold-open uses thread/read and never triggers thread/resume.
+    assert.equal(fake.calls.filter((c) => c.method === "thread/read").length, 1);
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("cold-open falls back to thread/resume when thread/read is unsupported, preserving recencyAt", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
   fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }], defaultReasoningEffort: "low" }] });
@@ -482,11 +613,12 @@ test("cold-open watchSession/getSnapshot resolves unknown thread directly via th
   fake.willRespond("thread/list", { data: [], nextCursor: null });
   fake.willRespond("thread/resume", {
     thread: {
-      id: "t-cold",
-      name: "Cold Thread",
+      id: "t-cold-fallback",
+      name: "Cold Fallback",
       cwd: "/cold",
       createdAt: 1700000000,
-      updatedAt: 1700000010,
+      recencyAt: 1700000010,
+      updatedAt: 1797151849,
       turns: [
         {
           id: "turn-cold-1",
@@ -509,16 +641,15 @@ test("cold-open watchSession/getSnapshot resolves unknown thread directly via th
   const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/default" });
   try {
     const ctx = { signal: new AbortController().signal };
-    const snap = await adapter.getSnapshot({ session_id: "t-cold" }, ctx);
-    assert.equal(snap.session.id, "t-cold");
-    assert.equal(snap.session.title, "Cold Thread");
+    const snap = await adapter.getSnapshot({ session_id: "t-cold-fallback" }, ctx);
+    assert.equal(snap.session.id, "t-cold-fallback");
+    assert.equal(snap.session.title, "Cold Fallback");
+    assert.equal(snap.session.updated_at, new Date(1700000010 * 1000).toISOString());
     assert.equal(snap.turns.length, 1);
     assert.equal(snap.session.selections.find((s) => s.id === "model")?.value, "gpt-6.1-sol");
     assert.equal(snap.session.selections.find((s) => s.id === "effort")?.value, "high");
     assert.equal(snap.session.selections.find((s) => s.id === "mode")?.value, "bypass");
-    // Already resumed + hydrated during cold resolve: no extra thread/read needed.
     assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 1);
-    assert.equal(fake.calls.filter((c) => c.method === "thread/read").length, 0);
   } finally {
     await adapter.close();
   }
@@ -686,23 +817,23 @@ test("handles legacy thread/compacted notification without contextCompaction ite
   }
 });
 
-test("locked thread falls back to read-only thread/read, blocks mutations, syncs silently on poll, and unlocks once released", async () => {
+test("locked thread opens read-only via thread/read, detects lock on write, syncs silently on poll, and unlocks once released", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
   fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
   fake.willRespond("permissionProfile/list", { data: [] });
   fake.willRespond("thread/list", {
-    data: [{ id: "t-locked", cwd: "/lk", name: "Active in Desktop", createdAt: 1700000000, updatedAt: 1700000010 }],
+    data: [{ id: "t-locked", cwd: "/lk", name: "Active in Desktop", createdAt: 1700000000, recencyAt: 1700000010, updatedAt: 1700000010 }],
     nextCursor: null,
   });
-  // Initial hydrate tries thread/resume -> locked -> falls back to thread/read.
-  fake.willReject("thread/resume", "thread t-locked already has an active writer");
+  // Initial hydrate reads read-only via thread/read without grabbing the writer lock.
   fake.willRespond("thread/read", {
     thread: {
       id: "t-locked",
       cwd: "/lk",
       model: "gpt-6.1-sol",
       name: "Active in Desktop",
+      recencyAt: 1700000010,
       updatedAt: 1700000010,
       turns: [
         {
@@ -725,27 +856,35 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
     await adapter.getSessions({}, ctx);
     const snap = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
     assert.equal(snap.turns.length, 1);
-    assert.equal(snap.session.capabilities.send.supported, true);
-    assert.equal(snap.session.capabilities.send.available, false);
-    assert.equal(snap.session.capabilities.send.reason, "locked_by_other_writer");
-    assert.equal(snap.session.capabilities.rename.available, false);
-    assert.equal(snap.session.capabilities.delete.available, false);
-    assert.equal(snap.session.capabilities.fork.available, false);
-    assert.equal(snap.session.capabilities.set_selections.available, false);
-    assert.equal(snap.session.commands.find((c) => c.name === "compact")?.disabled, true);
-    assert.equal(snap.session.actions.find((a) => a.id === "archive")?.disabled, true);
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 0);
 
-    // Mutations must fail with structured busy + locked_by_other_writer reason without touching RPC.
+    // First write attempt calls thread/resume -> locked by external Codex writer -> transitions to read-only lock mode.
+    fake.willReject("thread/resume", "thread t-locked already has an active writer");
     await assert.rejects(
       () => adapter.send({ session_id: "t-locked", client_msg_id: cid(), parts: [{ type: "text", text: "blocked" }] }, ctx),
       (err: unknown) =>
         (err as { code?: string; details?: { reason?: string } })?.code === "busy" &&
         (err as { details?: { reason?: string } })?.details?.reason === "locked_by_other_writer",
     );
+
+    const lockedSnap = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
+    assert.equal(lockedSnap.session.capabilities.send.supported, true);
+    assert.equal(lockedSnap.session.capabilities.send.available, false);
+    assert.equal(lockedSnap.session.capabilities.send.reason, "locked_by_other_writer");
+    assert.equal(lockedSnap.session.capabilities.rename.available, false);
+    assert.equal(lockedSnap.session.capabilities.delete.available, false);
+    assert.equal(lockedSnap.session.capabilities.fork.available, false);
+    assert.equal(lockedSnap.session.capabilities.set_selections.available, false);
+    assert.equal(lockedSnap.session.commands.find((c) => c.name === "compact")?.disabled, true);
+    assert.equal(lockedSnap.session.actions.find((a) => a.id === "archive")?.disabled, true);
+
+    // Subsequent mutations fail immediately with structured busy + locked_by_other_writer without touching RPC.
+    const callsBeforeBlockedRename = fake.calls.length;
     await assert.rejects(
       () => adapter.renameSession({ session_id: "t-locked", title: "Nope" }, ctx),
       (err: unknown) => (err as { details?: { reason?: string } })?.details?.reason === "locked_by_other_writer",
     );
+    assert.equal(fake.calls.length, callsBeforeBlockedRename);
 
     // 1. Silent poll while still locked and unchanged must NOT rotate epoch.
     fake.willReject("thread/resume", "thread t-locked already has an active writer");
@@ -754,6 +893,7 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
         id: "t-locked",
         cwd: "/lk",
         name: "Active in Desktop",
+        recencyAt: 1700000010,
         updatedAt: 1700000010,
         turns: [
           {
@@ -771,7 +911,7 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
     });
     await adapter.runSessionAction({ session_id: "t-locked", action_id: "reload", input: "poll" }, ctx);
     const unchanged = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
-    assert.equal(unchanged.epoch, snap.epoch, "unchanged silent poll must not rotate epoch");
+    assert.equal(unchanged.epoch, lockedSnap.epoch, "unchanged silent poll must not rotate epoch");
 
     // 2. Silent poll while still locked and other Codex wrote a new turn updates turns in place.
     fake.willReject("thread/resume", "thread t-locked already has an active writer");
@@ -780,6 +920,7 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
         id: "t-locked",
         cwd: "/lk",
         name: "Active in Desktop",
+        recencyAt: 1700000020,
         updatedAt: 1700000020,
         turns: [
           {
@@ -809,13 +950,15 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
     assert.equal(updated.turns[1]?.status, "running");
     assert.equal(updated.session.capabilities.send.available, false);
 
-    // 3. Once the external writer releases the lock, poll resumes and unlocks capabilities automatically.
+    // 3. Once the external writer releases the lock, poll resumes and unlocks capabilities automatically
+    //    while preserving recencyAt even though thread/resume returns a wall-clock updatedAt.
     fake.willRespond("thread/resume", {
       thread: {
         id: "t-locked",
         cwd: "/lk",
         name: "Active in Desktop",
-        updatedAt: 1700000030,
+        recencyAt: 1700000025,
+        updatedAt: 1797159999,
         turns: [
           {
             id: "turn-1",
@@ -844,6 +987,7 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
     const unlockedRes = await adapter.runSessionAction({ session_id: "t-locked", action_id: "reload", input: "poll" }, ctx);
     assert.equal(unlockedRes.session?.capabilities.send.available, true);
     assert.equal(unlockedRes.session?.capabilities.send.reason, undefined);
+    assert.equal(unlockedRes.session?.updated_at, new Date(1700000025 * 1000).toISOString());
 
     const unlocked = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
     assert.equal(unlocked.turns[1]?.status, "completed");
@@ -855,40 +999,124 @@ test("locked thread falls back to read-only thread/read, blocks mutations, syncs
   }
 });
 
-test("cold-open of a locked thread falls back to thread/read in read-only mode", async () => {
+test("cold-open of a locked unprojected thread falls back cleanly to read-only mode", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
   fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
   fake.willRespond("permissionProfile/list", { data: [] });
   fake.willRespond("thread/list", { data: [], nextCursor: null });
-  fake.willReject("thread/resume", "thread t-cold-locked already has an active writer");
   fake.willRespond("thread/read", {
     thread: {
       id: "t-cold-locked",
       cwd: "/cold-lk",
       name: "Cold Locked",
+      preview: "hello locked",
       model: "gpt-6.1-sol",
       createdAt: 1700000000,
+      recencyAt: 1700000010,
       updatedAt: 1700000010,
-      turns: [
-        {
-          id: "turn-c1",
-          status: "completed",
-          startedAt: 1700000001,
-          completedAt: 1700000002,
-          items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "hello locked" }] }],
-        },
-      ],
+      turns: [],
     },
   });
+  fake.willReject("thread/resume", "thread t-cold-locked already has an active writer");
   const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/default" });
   try {
     const ctx = { signal: new AbortController().signal };
     const snap = await adapter.getSnapshot({ session_id: "t-cold-locked" }, ctx);
     assert.equal(snap.session.title, "Cold Locked");
-    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.updated_at, new Date(1700000010 * 1000).toISOString());
     assert.equal(snap.session.capabilities.send.available, false);
     assert.equal(snap.session.capabilities.send.reason, "locked_by_other_writer");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("passive open & watchSession preserve sidebar updated_at via recencyAt and never call thread/resume", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.2-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  const nov5 = 1793871910; // 2026-11-05T09:45:10.000Z
+  const dec13 = 1797151849; // 2026-12-13T08:50:49.000Z (bumped by thread_settings_applied)
+  fake.willRespond("thread/list", {
+    data: [
+      { id: "t-old", cwd: "/proj", name: "Old Thread", createdAt: nov5, recencyAt: nov5, updatedAt: dec13 },
+      { id: "t-new", cwd: "/proj", name: "New Thread", createdAt: 1797089171, recencyAt: 1797089523, updatedAt: 1797089732 },
+    ],
+    nextCursor: null,
+  });
+  fake.willRespond("thread/read", {
+    thread: {
+      id: "t-old",
+      cwd: "/proj",
+      name: "Old Thread",
+      model: "gpt-6.2-sol",
+      createdAt: nov5,
+      recencyAt: nov5,
+      updatedAt: dec13,
+      turns: [
+        {
+          id: "turn-old-1",
+          status: "completed",
+          // Missing startedAt/completedAt must NEVER bump session.updated_at to Date.now()
+          items: [
+            { id: "u1", type: "userMessage", content: [{ type: "text", text: "old prompt" }] },
+            { id: "a1", type: "agentMessage", text: "old reply" },
+          ],
+        },
+      ],
+    },
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/proj" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const listed = await adapter.getSessions({}, ctx);
+    // Ordering must use recencyAt (t-new before t-old), NOT updatedAt (where t-old was bumped to dec13).
+    assert.deepEqual(listed.sessions.map((s) => s.id), ["t-new", "t-old"]);
+    assert.equal(listed.sessions[1]?.updated_at, new Date(nov5 * 1000).toISOString());
+
+    // Opening via watchSession must stay read-only (thread/read only, zero thread/resume) and preserve updated_at.
+    const watchAbort = new AbortController();
+    const iter = adapter.watchSession({ session_id: "t-old" }, { signal: watchAbort.signal })[Symbol.asyncIterator]();
+    const first = await iter.next();
+    watchAbort.abort();
+    assert.equal(first.done, false);
+    assert.equal(first.value?.type, "snapshot");
+    if (first.value?.type === "snapshot") {
+      assert.equal(first.value.snapshot.session.updated_at, new Date(nov5 * 1000).toISOString());
+      assert.equal(first.value.snapshot.turns.length, 1);
+      assert.equal(first.value.snapshot.turns[0]?.started_at, new Date(nov5 * 1000).toISOString());
+    }
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 0);
+    const listAfter = await adapter.getSessions({}, ctx);
+    assert.deepEqual(listAfter.sessions.map((s) => s.id), ["t-new", "t-old"]);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("thread/list falls back cleanly when an older codex app-server rejects sortKey recency_at", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willReject("thread/list", "invalid params: unknown variant `recency_at`");
+  fake.willRespond("thread/list", {
+    data: [{ id: "t-legacy", cwd: "/leg", name: "Legacy", createdAt: 1700000000, updatedAt: 1700000050 }],
+    nextCursor: null,
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/leg" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const listed = await adapter.getSessions({}, ctx);
+    assert.equal(listed.sessions.length, 1);
+    assert.equal(listed.sessions[0]?.id, "t-legacy");
+    assert.equal(listed.sessions[0]?.updated_at, new Date(1700000050 * 1000).toISOString());
+    const listCalls = fake.calls.filter((c) => c.method === "thread/list");
+    assert.equal(listCalls.length, 2);
+    assert.equal((listCalls[0]?.params as Record<string, unknown>)?.sortKey, "recency_at");
+    assert.equal((listCalls[1]?.params as Record<string, unknown>)?.sortKey, undefined);
   } finally {
     await adapter.close();
   }

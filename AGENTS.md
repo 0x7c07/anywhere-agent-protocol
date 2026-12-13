@@ -27,7 +27,7 @@
 修改任何模块时，必须保持 [`spec/v0.1/invariants.md`](spec/v0.1/invariants.md) 中的 8 条状态机保证成立：
 
 1. **客户端单向发起与状态化交互**：全协议仅包含 `Client → Agent` 的 Unary 调用与 Server Stream 订阅；权限审批、提问与外部授权统一投影为 `Snapshot.interactions` 并经 `sessions.interact` 解除。
-2. **首帧完整快照与整项幂等替换**：四个 `watch*` 流在首帧固定返回完整当前快照，后续 `*_upsert` 事件携带实体完整最新态；客户端按 `id` 覆盖并按 `seq` 严格升序排列。
+2. **首帧完整快照与整项幂等替换**：所有 `watch*` 流在首帧返回订阅范围内的完整当前快照，后续 `*_upsert` 事件携带实体完整最新态；客户端按 `id` 覆盖并按 `seq` 严格升序排列。
 3. **基于交互实例 ID 与目标态的并发仲裁**：一次性门控每次分配独立 `interaction.id`，首个有效响应生效，后续并发请求返回 `interaction_closed`；常驻控制挂件与 `Selections` 采用目标态幂等更新。
 4. **`epoch` 连续性标识、三重身份与有界分页**：同 `epoch` 内已发出的 `id` 与 `seq` 恒定不变，晚绑定持久 ID 仅补填至 `stable_id`；`get_snapshot` 与 `get_timeline` 返回轮次数严格满足 `turns.length <= max_turns`。
 5. **用户输入即时接纳与短期幂等**：`sessions.send` 接纳即返回 `SendResult`，凭 `client_msg_id` 在会话存活期内的有界窗口中幂等去重（`AapSessionEngine` 每会话保留最近 256 条），并在进入轮次时立即广播标准 `UserItem`。

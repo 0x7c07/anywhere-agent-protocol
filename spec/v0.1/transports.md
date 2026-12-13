@@ -97,7 +97,7 @@ AAP 的全部业务交互由客户端发起的一元调用（Unary）与服务�
 AAP 映射为两个满足 `MESHCALL_STRICT=1` 规范的定向服务（`targeted: true`，按工作站 `instanceId` 或绑定实例的 Tunnel 精确路由）：
 
 1. **`aap.v1.Agents`**：暴露 `get_agents`（只读幂等 Unary）、`watch_agents`（只读幂等 `server_stream`）、`authenticate`（Unary）与 `inspect_context`（只读幂等 Unary）。
-2. **`aap.v1.Sessions`**：暴露全部会话方法，其中 `watch_sessions`、`watch`、`watch_slot` 直接映射为 MeshCall `server_stream`，自动获得基于条目信用窗口（Credit Flow Control）的消费端限速与原生取消传播；`create`（凭 `client_request_id`）与 `send`（凭 `client_msg_id`）同时将幂等键传入 MeshCall 的 `idempotencyKey` 调用选项。
+2. **`aap.v1.Sessions`**：暴露全部会话方法，其中 `watch_sessions`、`watch`、`watch_slots`、`watch_slot` 直接映射为 MeshCall `server_stream`，自动获得基于条目信用窗口（Credit Flow Control）的消费端限速与原生取消传播；`create`（凭 `client_request_id`）与 `send`（凭 `client_msg_id`）同时将幂等键传入 MeshCall 的 `idempotencyKey` 调用选项。
 
 ### 3.2 错误码映射
 

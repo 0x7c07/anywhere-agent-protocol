@@ -16,6 +16,7 @@
 - `agents.get_agents` 发现 Agent，`agents.inspect_context` 在新建会话前返回配置项；
 - `sessions.create`，以及 `sessions.send` 按 `client_msg_id` 去重；
 - `sessions.get_snapshot` 只返回尾部轮次，`sessions.get_timeline` 翻页结果不超过 `max_turns`；
+- 会话列表和快照按请求省略命令或筛选槽位，`sessions.get_commands`、`sessions.get_slots` 和 `sessions.watch_slots` 可单独读取命令、读取及订阅摘要。
 - `sessions.set_selections` 切换模型后，`SessionCapabilities`（如 `input_image`）随之更新；
 - **退订不中断任务**：轮次运行中 `abort()` 掉 `sessions.watch` 订阅后，会话仍是 `"running"`；调用 `sessions.interrupt` 后才变为 `"idle"`，最后一轮标记为 `"interrupted"`。
 
