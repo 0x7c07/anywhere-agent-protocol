@@ -57,6 +57,8 @@ import {
 import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
 export interface CodexAdapterOptions {
+  /** Hosts opt in to one extra model sample for new unnamed sessions. Rechecked before applying the result. */
+  shouldAutoTitle?: (sessionId: ID) => boolean;
   /** Hosts may persist local dismissals and accepted replies without saving any message content. */
   hasInteractionReceipt?: (sessionId: ID, interactionId: ID) => boolean;
   agentId?: string;
@@ -84,6 +86,10 @@ interface ThreadResumeResult {
 
 interface SessionState {
   id: ID;
+  /** Only set at creation, never when loading history or forking. A rename clears it immediately. */
+  autoTitle?: "pending" | "sampling";
+  /** Notifications can share a stdio read with the turn/start response, before its promise resumes. */
+  startingTurn?: Array<{ method: string; params: unknown }>;
   questions: AsyncQuestions;
   threadId: string;
   cwd: string;
@@ -646,6 +652,10 @@ export class CodexAdapter implements AapHandler {
     }
     const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
     if (!st) return;
+    if (st.startingTurn && (method.startsWith("turn/") || method.startsWith("item/") || method === "rawResponseItem/completed" || method === "error")) {
+      st.startingTurn.push({ method, params });
+      return;
+    }
     switch (method) {
       case "serverRequest/resolved":
         for (const [id, request] of this.pending) {
@@ -681,6 +691,7 @@ export class CodexAdapter implements AapHandler {
         return;
       case "thread/name/updated":
         if (typeof p.threadName === "string" && p.threadName) {
+          st.autoTitle = undefined;
           const title = this.clipText(p.threadName, 80);
           this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
         }
@@ -1066,6 +1077,7 @@ export class CodexAdapter implements AapHandler {
     if (!st.model && typeof thread.model === "string" && thread.model) st.model = thread.model;
     if (!st.effort && typeof thread.reasoningEffort === "string" && thread.reasoningEffort) st.effort = thread.reasoningEffort;
     const rawTitle = thread.name || thread.preview;
+    if (thread.name) st.autoTitle = undefined;
     if (typeof rawTitle === "string" && rawTitle.trim()) {
       patch.title = this.clipText(rawTitle, 80);
     }
@@ -1253,6 +1265,7 @@ export class CodexAdapter implements AapHandler {
               continue;
             }
             known.exists = true;
+            if (t.name) known.autoTitle = undefined;
             if (known.turn) continue;
             const title = this.clipText(String(t.name || t.preview || "Untitled"), 80);
             const cur = this.engine.getSession(known.id);
@@ -1342,12 +1355,13 @@ export class CodexAdapter implements AapHandler {
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
     const wantedModel = params.selections?.model;
     // The session id is the thread id, so notifications, listings and other processes all agree on it.
-    const started = await this.rpc.request<{ thread: { id: string } }>("thread/start", {
+    const started = await this.rpc.request<{ thread: { id: string; name?: string | null } }>("thread/start", {
       cwd,
       ...(typeof wantedModel === "string" ? { model: wantedModel } : {}),
     });
     const id = String(started.thread.id);
     const st = this.newState(id, cwd, true, true);
+    if (this.options.shouldAutoTitle && !params.title && !started.thread.name) st.autoTitle = "pending";
     const selections = buildCodexPreSessionSelections(catalog, params.selections ?? {});
     const pick = (sid: string): string | undefined => {
       const value = selections.find((s) => s.id === sid)?.value;
@@ -1362,7 +1376,7 @@ export class CodexAdapter implements AapHandler {
       id,
       agent: this.agentRef(),
       native_session_id: id,
-      title: params.title ?? "New conversation",
+      title: params.title ?? started.thread.name ?? "New conversation",
       cwd: st.cwd,
       status: "idle",
       created_at: new Date().toISOString(),
@@ -1515,6 +1529,7 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     const title = params.title.trim();
     if (!title) throw new AapError("invalid_argument", "Title must not be empty");
+    st.autoTitle = undefined;
     if (st.exists) {
       await this.withResumedThread(
         st,
@@ -2231,6 +2246,22 @@ export class CodexAdapter implements AapHandler {
       st.exists = true;
       st.resumed = true;
     }
+    if (st.startingTurn) throw new AapError("busy", "A turn is starting", { retryable: true });
+    const early: NonNullable<SessionState["startingTurn"]> = [];
+    st.startingTurn = early;
+    try {
+      return await this.submitTurn(st, input, items);
+    } finally {
+      st.startingTurn = undefined;
+      for (const event of early) this.onNotification(event.method, event.params);
+    }
+  }
+
+  private async submitTurn(
+    st: SessionState,
+    input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">,
+    items: unknown[],
+  ): Promise<SendResult> {
     const res = await this.withResumedThread(st, () => {
       const activePolicy = this.policyFor(st.mode, st.cwd);
       return this.rpc.request<{ turn: { id: string } }>("turn/start", {
@@ -2371,7 +2402,45 @@ export class CodexAdapter implements AapHandler {
       this.engine.upsertTurn(st.id, { ...turn, items, status, ended_at: new Date().toISOString(), ...(status === "error" && error ? { error } : {}) });
     }
     this.syncHeader(st, { status: "idle" });
+    if (st.autoTitle === "pending") {
+      st.autoTitle = undefined;
+      if (status === "completed" && turn?.items.some((item) => item.type === "user")) {
+        void this.generateTitle(st, active.id);
+      }
+    }
     void this.drainQueue(st);
+  }
+
+  /** A sample reuses the current model and context without sending a message or creating a second turn. */
+  private async generateTitle(st: SessionState, turnId: ID): Promise<void> {
+    st.autoTitle = "sampling";
+    const eligible = () => st.autoTitle === "sampling" && this.states.get(st.id) === st &&
+      !this.closed && st.resumed && !st.lockedByOtherWriter && this.options.shouldAutoTitle?.(st.id);
+    try {
+      if (!eligible()) return;
+      const sample = await this.rpc.request<{ sourceTurnId: string; text: string | null }>("thread/sample", {
+        threadId: st.threadId,
+        expectedTurnId: turnId,
+        disableMcp: true,
+        prompt: "Write a concise conversation title describing the user's main task in the language of their request. " +
+          "Return only the title, one line under 60 characters, without quotes or Markdown. Never call tools or include secrets.",
+      });
+      if (!eligible() || sample.sourceTurnId !== turnId || typeof sample.text !== "string") return;
+      const title = sample.text.trim();
+      if (!title || /[\p{Cc}\u2028\u2029]/u.test(title) || Array.from(title).length > 80) return;
+
+      // Another client can rename the thread without a notification. Never resume a closed thread for a title.
+      const { thread } = await this.rpc.request<{ thread: { name?: string | null } }>("thread/read", {
+        threadId: st.threadId, includeTurns: false,
+      });
+      if (thread.name || !eligible()) return;
+      await this.rpc.request("thread/name/set", { threadId: st.threadId, name: title });
+      if (eligible()) this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
+    } catch {
+      // Older app-servers lack thread/sample. Keep the first-message preview on any failure.
+    } finally {
+      st.autoTitle = undefined;
+    }
   }
 
   /** Re-derives capabilities and selections from the adapter's state and publishes the session header. */
