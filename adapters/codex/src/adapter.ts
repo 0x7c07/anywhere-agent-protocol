@@ -183,6 +183,10 @@ function lockedByOtherWriterError(): AapError {
   );
 }
 
+function latestCompaction(turn?: Turn) {
+  return turn?.items.filter((item) => item.type === "notice" && item.kind === "compaction").at(-1);
+}
+
 function turnsContentEqual(prev: readonly Turn[], next: readonly Turn[]): boolean {
   if (prev.length !== next.length) return false;
   for (let i = 0; i < prev.length; i += 1) {
@@ -779,7 +783,7 @@ export class CodexAdapter implements AapHandler {
   protected patchCompactionTokenDelta(st: SessionState, turnId: ID, tokensBefore: number, tokensAfter: number): void {
     const turn = this.engine.getTurn(st.id, turnId);
     if (!turn) return;
-    const notice = turn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    const notice = latestCompaction(turn);
     if (!notice || notice.type !== "notice") return;
     this.engine.upsertItem(st.id, turnId, {
       ...notice,
@@ -791,37 +795,13 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected onThreadCompacted(st: SessionState, turnId?: string): void {
-    const activeTurnId = turnId ?? st.turn?.id;
+    const id = turnId ?? st.turn?.id ?? `compact_${randomUUID()}`;
     const tokensBefore = st.pendingCompactTokensBefore;
     const tokensAfter = this.engine.getSession(st.id).usage?.context_used_tokens;
-    const ext =
-      tokensBefore != null && tokensAfter != null
-        ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
-        : undefined;
-    if (st.turn) {
-      const targetTurnId = st.turn.id;
-      const turn = this.engine.getTurn(st.id, targetTurnId);
-      const existing = turn?.items.find((it) => it.type === "notice" && it.kind === "compaction");
-      if (existing) {
-        if (ext) {
-          this.engine.upsertItem(st.id, targetTurnId, { ...existing, ext: { ...(existing.ext ?? {}), ...ext } });
-        }
-      } else {
-        this.engine.upsertItem(st.id, targetTurnId, {
-          id: `cmp_${targetTurnId}`,
-          seq: this.engine.allocateItemSeq(st.id, targetTurnId),
-          type: "notice",
-          kind: "compaction",
-          title: "Context compacted",
-          ...(ext ? { ext } : {}),
-        });
-      }
-      return;
-    }
     // Compatibility fallback for Codex servers that emit `thread/compacted` without `turn/started` / `turn/completed`.
-    const id = activeTurnId ?? `compact_${randomUUID()}`;
-    const now = new Date().toISOString();
-    if (!this.engine.getTurn(st.id, id)) {
+    const turn = this.engine.getTurn(st.id, id);
+    if (!turn) {
+      const now = new Date().toISOString();
       this.engine.upsertTurn(st.id, {
         id,
         seq: this.engine.allocateTurnSeq(st.id),
@@ -832,17 +812,22 @@ export class CodexAdapter implements AapHandler {
         items: [],
       });
     }
-    const turn = this.engine.getTurn(st.id, id);
-    if (turn && !turn.items.some((it) => it.type === "notice" && it.kind === "compaction")) {
-      this.engine.upsertItem(st.id, id, {
-        id: `cmp_${id}`,
-        seq: this.engine.allocateItemSeq(st.id, id),
-        type: "notice",
-        kind: "compaction",
-        title: "Context compacted",
-        ...(ext ? { ext } : {}),
-      });
-    }
+    const existing = latestCompaction(turn);
+    this.engine.upsertItem(st.id, id, {
+      id: existing?.id ?? `cmp_${id}`,
+      seq: existing?.seq ?? this.engine.allocateItemSeq(st.id, id),
+      type: "notice",
+      kind: "compaction",
+      title: "Context compacted",
+      ext: {
+        ...existing?.ext,
+        "aap/status": "completed",
+        ...(tokensBefore != null && tokensAfter != null
+          ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+          : {}),
+      },
+    });
+    if (st.turn) return;
     st.compacting = false;
     st.pendingCompactTokensBefore = undefined;
     this.syncHeader(st, { status: "idle" });
@@ -963,6 +948,7 @@ export class CodexAdapter implements AapHandler {
         upsert({ id, seq, type: "tool", title: `View ${String(item.path ?? "image")}`, kind: "read", status: "completed", input: { path: item.path } });
         return;
       case "contextCompaction": {
+        const completed = done || existing?.ext?.["aap/status"] === "completed";
         const tokensBefore = !this.replay ? st.pendingCompactTokensBefore : undefined;
         const tokensAfter = done && !this.replay ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
         const ext =
@@ -974,8 +960,8 @@ export class CodexAdapter implements AapHandler {
           seq,
           type: "notice",
           kind: "compaction",
-          title: "Context compacted",
-          ...(ext ? { ext } : {}),
+          title: completed ? "Context compacted" : "Compacting context",
+          ext: { ...ext, "aap/status": completed ? "completed" : "running" },
         });
         return;
       }
@@ -1845,7 +1831,10 @@ export class CodexAdapter implements AapHandler {
       case "imageView":
         return { id, seq, type: "tool", title: `View ${String(item.path ?? "image")}`, kind: "read", status: "completed", input: { path: item.path } };
       case "contextCompaction":
-        return { id, seq, type: "notice", kind: "compaction", title: "Context compacted" };
+        return {
+          id, seq, type: "notice", kind: "compaction", title: "Context compacted",
+          ...(item.completedAtMs != null ? { ext: { "aap/status": "completed" } } : {}),
+        };
       default:
         return null;
     }
@@ -2366,8 +2355,16 @@ export class CodexAdapter implements AapHandler {
         if (it.type === "tool" && (it.status === "pending" || it.status === "in_progress")) {
           return { ...it, status: status === "completed" ? ("completed" as const) : ("failed" as const) };
         }
-        if (it.type === "notice" && it.kind === "compaction" && tokensBefore != null && tokensAfter != null && !it.ext?.["aa/compaction"]) {
-          return { ...it, ext: { ...(it.ext ?? {}), "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } } };
+        if (it.type === "notice" && it.kind === "compaction") {
+          // Only settle unfinished notices. A later error in this turn cannot undo a successful compaction.
+          const ext = { ...it.ext };
+          if (ext["aap/status"] === "running") {
+            ext["aap/status"] = status === "error" ? "failed" : status === "interrupted" ? "cancelled" : "completed";
+          }
+          if (tokensBefore != null && tokensAfter != null && !ext["aa/compaction"]) {
+            ext["aa/compaction"] = { tokens_before: tokensBefore, tokens_after: tokensAfter };
+          }
+          return { ...it, title: ext["aap/status"] === "completed" ? "Context compacted" : "Context compaction stopped", ext };
         }
         return it;
       });
