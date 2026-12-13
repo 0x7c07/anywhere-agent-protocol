@@ -15,6 +15,7 @@ import {
   type Command,
   type CreateSessionRequest,
   type CreateSessionResponse,
+  type FormField,
   type ID,
   type InspectContextRequest,
   type InspectContextResponse,
@@ -44,6 +45,7 @@ import {
   type ElicitationRequestedSchema,
 } from "@anywhere-labs/aap/adapters";
 
+import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./async-questions.js";
 import {
   CODEX_LOCKED_REASON,
   CODEX_MODES,
@@ -52,9 +54,11 @@ import {
   buildCodexPreSessionSelections,
   type CodexCatalog,
 } from "./mapper.js";
-import { CodexRpc, type CodexRpcLike, type ServerRequestHandler } from "./rpc.js";
+import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
 export interface CodexAdapterOptions {
+  /** Hosts may persist local dismissals and accepted replies without saving any message content. */
+  hasInteractionReceipt?: (sessionId: ID, interactionId: ID) => boolean;
   agentId?: string;
   agentTitle?: string;
   defaultCwd?: string;
@@ -80,6 +84,7 @@ interface ThreadResumeResult {
 
 interface SessionState {
   id: ID;
+  questions: AsyncQuestions;
   threadId: string;
   cwd: string;
   model?: string;
@@ -249,6 +254,7 @@ export class CodexAdapter implements AapHandler {
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
       for (const st of this.states.values()) st.resumed = false;
+      this.cancelPending();
       this.syncAgentDescriptor(reason);
       if (this.closed) return;
       try {
@@ -339,7 +345,7 @@ export class CodexAdapter implements AapHandler {
     return this.catalogInflight;
   }
 
-  protected readonly pending = new Map<ID, { sessionId: ID; method: string; params: Record<string, any>; resolve: (result: unknown) => void }>();
+  protected readonly pending = new Map<ID, { sessionId: ID; requestId: RpcId; method: string; params: Record<string, any>; resolve: (result: unknown) => void }>();
 
   protected cancelResult(method: string): unknown {
     if (method === "item/tool/requestUserInput") return { answers: {} };
@@ -348,12 +354,13 @@ export class CodexAdapter implements AapHandler {
     return { decision: "cancel" };
   }
 
-  /** Answers every request still waiting for the user, so the app-server does not hang on a finished turn. */
-  protected cancelPending(st: SessionState): void {
+  /** A non-blocking RPC remains answerable until Codex resolves it or the thread closes. */
+  protected cancelPending(sessionId?: ID, scope: "turn" | "thread" = "thread"): void {
     for (const [id, p] of [...this.pending.entries()]) {
-      if (p.sessionId !== st.id) continue;
+      if (sessionId !== undefined && p.sessionId !== sessionId) continue;
+      if (scope === "turn" && p.method === "item/tool/requestUserInput" && p.params.isBlocking === false) continue;
       try {
-        this.engine.closeInteraction(st.id, id);
+        this.engine.closeInteraction(p.sessionId, id);
       } catch {
         // Already closed.
       }
@@ -362,7 +369,7 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  protected handleServerRequest: ServerRequestHandler = (method, params) => {
+  protected handleServerRequest: ServerRequestHandler = (method, params, requestId) => {
     const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, any>;
     const st = this.stateByThread(p.threadId);
     const known = [
@@ -379,7 +386,7 @@ export class CodexAdapter implements AapHandler {
       const turnId = st.turn?.id ?? (typeof p.turnId === "string" ? p.turnId : undefined);
       const base = {
         id,
-        blocking: true,
+        blocking: method !== "item/tool/requestUserInput" || p.isBlocking !== false,
         ...(turnId ? { turn_id: turnId } : {}),
         ...(typeof p.itemId === "string" ? { item_id: p.itemId } : {}),
         created_at: new Date().toISOString(),
@@ -426,7 +433,7 @@ export class CodexAdapter implements AapHandler {
         };
       } else if (method === "item/tool/requestUserInput") {
         const questions: any[] = Array.isArray(p.questions) ? p.questions : [];
-        const fields = questions.map((q) => ({
+        const fields = questions.map<FormField>((q) => ({
           id: String(q.id),
           label: String(q.question ?? q.header ?? ""),
           ...(q.header ? { description: String(q.header) } : {}),
@@ -438,16 +445,8 @@ export class CodexAdapter implements AapHandler {
                 options: q.options.map((o: any) => ({ value: String(o.label), label: String(o.label), ...(o.description ? { description: String(o.description) } : {}) })),
               }
             : { type: "text", ...(q.isSecret === true ? { secret: true } : {}) },
-        })) as any[];
-        interaction = {
-          ...base,
-          role: "question",
-          title: fields.length === 1 ? fields[0].label : "Codex has questions",
-          actions: [
-            { id: "submit", kind: "form", label: "Answer", fields, submit_label: "Submit" },
-            { id: "decline", kind: "button", label: "Skip" },
-          ],
-        };
+        }));
+        interaction = { ...base, ...questionForm(fields) };
       } else {
         const serverName = String(p.serverName ?? "An MCP server");
         const message = typeof p.message === "string" && p.message.trim() ? p.message : `${serverName} asks for input`;
@@ -494,7 +493,7 @@ export class CodexAdapter implements AapHandler {
           }
         }
       }
-      this.pending.set(id, { sessionId: st.id, method, params: p, resolve });
+      this.pending.set(id, { sessionId: st.id, requestId, method, params: p, resolve });
       this.engine.putInteraction(st.id, interaction);
     });
   };
@@ -504,6 +503,22 @@ export class CodexAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<{ resolved: boolean }> {
     const st = await this.resolveState(params.session_id);
+    if (isAsyncQuestion(params.interaction_id)) {
+      await this.ensureHydrated(st);
+      return st.questions.respond(params.interaction_id, params.action_id, params.input, async (client_msg_id, text) => {
+        const reply = { session_id: st.id, client_msg_id, parts: [{ type: "text" as const, text }] };
+        const active = st.turn;
+        try {
+          return await this.send(reply, _ctx);
+        } catch (err) {
+          // A steer can lose the race with turn/completed. Only retry an explicit rejection, never an unknown outcome.
+          if (active && !st.turn && /no active turn|turn not found/i.test(rpcErrorMessage(err))) {
+            return this.send(reply, _ctx);
+          }
+          throw err;
+        }
+      });
+    }
     const pending = this.pending.get(params.interaction_id);
     if (!pending) {
       // Throws `interaction_closed` when it was answered already, `not_found` when it never existed.
@@ -628,11 +643,26 @@ export class CodexAdapter implements AapHandler {
     const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
     if (!st) return;
     switch (method) {
+      case "serverRequest/resolved":
+        for (const [id, request] of this.pending) {
+          if (request.sessionId !== st.id || request.requestId !== p.requestId) continue;
+          this.pending.delete(id);
+          request.resolve(REQUEST_RESOLVED);
+          this.engine.closeInteraction(st.id, id);
+          break;
+        }
+        return;
       case "turn/started":
         if (p.turn?.id) this.ensureTurnFor(st, String(p.turn.id));
         return;
+      case "rawResponseItem/completed":
+        if (p.item?.type === "function_call") st.questions.observe(p.item, p.turnId);
+        return;
       case "item/started":
       case "item/completed":
+        if (p.item?.type === "agentMessage" || method === "item/completed") {
+          st.questions.observe(p.item, p.turnId ?? st.turn?.id);
+        }
         this.onItem(st, String(p.turnId ?? st.turn?.id ?? ""), p.item, method === "item/completed");
         return;
       case "item/agentMessage/delta":
@@ -653,6 +683,7 @@ export class CodexAdapter implements AapHandler {
         return;
       case "thread/closed":
         st.resumed = false;
+        this.cancelPending(st.id);
         if (st.turn) {
           this.flush();
           this.finishTurn(
@@ -819,6 +850,7 @@ export class CodexAdapter implements AapHandler {
 
   protected onTurnCompleted(st: SessionState, turn: any): void {
     this.flush();
+    for (const item of turn?.items ?? []) st.questions.observe(item, turn.id);
     if (!st.turn) return;
     const status = String(turn?.status ?? "completed");
     if (status === "failed") {
@@ -846,7 +878,7 @@ export class CodexAdapter implements AapHandler {
         const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
           c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
         );
-        if (parts.length > 0) upsert({ id, seq, type: "user", parts });
+        if (parts.length > 0) upsert({ id, seq, type: "user", parts: displayParts(parts) });
         return;
       }
       case "agentMessage":
@@ -1013,6 +1045,7 @@ export class CodexAdapter implements AapHandler {
   protected newState(id: ID, cwd: string, exists: boolean, resumed = false, lockedByOtherWriter = false): SessionState {
     const st: SessionState = {
       id,
+      questions: new AsyncQuestions(this.engine, id, this.options.hasInteractionReceipt),
       threadId: exists ? id : "",
       cwd,
       mode: this.catalog?.defaultMode ?? "default",
@@ -1521,6 +1554,7 @@ export class CodexAdapter implements AapHandler {
         if (!isRolloutMissingError(err)) throw err;
       }
     }
+    this.cancelPending(st.id);
     this.states.delete(st.id);
     this.engine.deleteSession(st.id);
     return { ok: true };
@@ -1609,6 +1643,7 @@ export class CodexAdapter implements AapHandler {
           if (!isRolloutMissingError(err)) throw err;
         }
       }
+      this.cancelPending(st.id);
       this.states.delete(st.id);
       this.engine.deleteSession(st.id);
       return { deleted: true, notice: "Conversation archived" };
@@ -1735,7 +1770,7 @@ export class CodexAdapter implements AapHandler {
         const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
           c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
         );
-        return parts.length > 0 ? { id, seq, type: "user", parts } : null;
+        return parts.length > 0 ? { id, seq, type: "user", parts: displayParts(parts) } : null;
       }
       case "agentMessage":
         if (typeof item.text === "string" && item.text.trim()) {
@@ -1870,6 +1905,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected replayTurns(st: SessionState, turns: readonly any[]): void {
+    st.questions.restore(turns);
     const fallbackIso = this.engine.hasSession(st.id) ? this.engine.getSession(st.id).updated_at : undefined;
     const materialized = this.materializeRawTurns(
       turns,
@@ -2017,6 +2053,7 @@ export class CodexAdapter implements AapHandler {
           this.engine.deleteSlot(st.id, slot.id);
         }
       }
+      if (rawTurns) st.questions.restore(rawTurns);
       if (opts.forceEmit || turnsChanged) {
         this.engine.resetTimelineEpoch(st.id, nextTurns);
       }
@@ -2230,15 +2267,16 @@ export class CodexAdapter implements AapHandler {
       items: [],
     });
     const itemId = `u_${turnId}`;
+    const parts = displayParts(input.parts);
     this.engine.upsertItem(st.id, turnId, {
       id: itemId,
       seq: this.engine.allocateItemSeq(st.id, turnId),
       type: "user",
       client_msg_id: input.client_msg_id,
       ...(input.command ? { command: input.command } : {}),
-      parts: input.parts,
+      parts,
     });
-    const text = input.parts.map((p) => (p.type === "text" ? p.text : "")).join(" ");
+    const text = parts.map((p) => (p.type === "text" ? p.text : "")).join(" ");
     const title = this.engine.getSession(st.id).title === "New conversation" && text.trim() ? this.clipText(text, 60) : undefined;
     this.syncHeader(st, title ? { title } : {});
     return { outcome: "started", turn_id: turnId, item_id: itemId };
@@ -2261,7 +2299,7 @@ export class CodexAdapter implements AapHandler {
       type: "user",
       client_msg_id: input.client_msg_id,
       ...(input.command ? { command: input.command } : {}),
-      parts: input.parts,
+      parts: displayParts(input.parts),
     });
     return { outcome: "steered", turn_id: turn.id, item_id: itemId };
   }
@@ -2320,7 +2358,7 @@ export class CodexAdapter implements AapHandler {
     st.compacting = false;
     const tokensBefore = st.pendingCompactTokensBefore;
     st.pendingCompactTokensBefore = undefined;
-    this.cancelPending(st);
+    this.cancelPending(st.id, "turn");
     const turn = this.engine.getTurn(st.id, active.id);
     if (turn) {
       const tokensAfter = status === "completed" ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;

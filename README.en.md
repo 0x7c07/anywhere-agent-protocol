@@ -186,7 +186,7 @@ yarn --cwd examples/meshcall start
 | MeshCall binding | Done | Passes `MESHCALL_STRICT=1`; per-instance routing, error-code round-trip, `Noise_IK` encryption |
 | `@anywhere-labs/aap-adapter-acp` | Done | ACP v2 / v1 negotiation, plans and subagents mapped to slots, child-slot approval bubbling |
 | `@anywhere-labs/aap-adapter-claude` | Done | Built on the Claude Agent SDK; send / queue / steer / interrupt, fork, rewind (conversation and files), plan review, model / effort / permission-mode selections |
-| `@anywhere-labs/aap-adapter-codex` | Done | Built on `codex app-server`; reuses Codex CLI / app threads and history, command and file-change approvals become `Interaction`s, read-only fallback when another process holds the thread |
+| `@anywhere-labs/aap-adapter-codex` | Done | Reuses Codex CLI / app threads and history through `codex app-server`. Supports approvals, blocking prompts and async forms that can be answered later. Falls back to read-only access when another process holds the thread. |
 | `@anywhere-labs/aap-adapter-agy` | Done | Built on `agy acp`; CLI and Desktop data directories, local transcript fallback hydration, plans / subagents / documents mapped to slots |
 | `conformance` | Done | One test suite run over four transports (including the encrypted tunnel) |
 | `packages/aap-py` (Python SDK) | Planned | Based on `uv` and Pydantic v2 |
