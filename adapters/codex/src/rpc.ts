@@ -5,6 +5,8 @@ import { AapError } from "@anywhere-labs/aap";
 import { killChildProcessTree, resolveWindowsSpawnCommand, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
 
 export type RpcId = number | string;
+/** Finish an outstanding handler without sending a second response after serverRequest/resolved. */
+export const REQUEST_RESOLVED = Symbol("serverRequest/resolved");
 
 export interface RpcErrorObject {
   code: number;
@@ -160,6 +162,7 @@ export class CodexRpc implements CodexRpcLike {
     }
     try {
       const result = await this.serverRequestHandler(method, params, id);
+      if (result === REQUEST_RESOLVED) return;
       this.write({ id, result: result ?? {} });
     } catch (err) {
       this.write({ id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });

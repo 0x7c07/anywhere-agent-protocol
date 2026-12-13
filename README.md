@@ -186,7 +186,7 @@ yarn --cwd examples/meshcall start
 | MeshCall 绑定 | 已完成 | 通过 `MESHCALL_STRICT=1` 检查，支持按实例路由、错误码往返和 `Noise_IK` 加密 |
 | `@anywhere-labs/aap-adapter-acp` | 已完成 | ACP v2 / v1 协商、计划与子代理映射为 Slot、子 Slot 审批冒泡 |
 | `@anywhere-labs/aap-adapter-claude` | 已完成 | 基于 Claude Agent SDK；发送 / 排队 / 插话 / 中断、fork、rewind（对话与文件）、计划审阅、模型 / 思考强度 / 权限模式 |
-| `@anywhere-labs/aap-adapter-codex` | 已完成 | 基于 `codex app-server`；复用 Codex CLI / App 的线程与历史，命令与文件改动审批转为 `Interaction`，被其他进程占用时降级只读 |
+| `@anywhere-labs/aap-adapter-codex` | 已完成 | 通过 `codex app-server` 复用 Codex CLI / App 的线程与历史，支持审批、阻塞式提问和可稍后回答的异步表单，被其他进程占用时降级只读 |
 | `@anywhere-labs/aap-adapter-agy` | 已完成 | 基于 `agy acp`；CLI 与 Desktop 双数据目录、本地 transcript 兜底水合、计划 / 子代理 / 文档映射为 Slot |
 | `conformance` | 已完成 | 同一组测试在四种传输上运行（含加密隧道） |
 | `packages/aap-py`（Python SDK） | 计划中 | 基于 `uv` 与 Pydantic v2 |
