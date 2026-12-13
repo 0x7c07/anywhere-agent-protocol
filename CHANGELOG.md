@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 宿主可以为 Codex 新对话开启首轮自动命名。生成标题会额外调用一次模型，并保留手动指定的名字。首轮极快返回时也能正确处理完成事件。（[046f32f1](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/046f32f1d76c2d1347006b808f5e0144252d50e1)）
 - Codex 压缩完成后会立即报告完成状态，即使当前任务还在继续。（[3bccf0b7](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/3bccf0b7bc854bfc1db3a339ad6c70cff23cf1d2)）
 - Codex 支持非阻塞提问，任务完成或重新打开对话后仍可补答。已处理的提问可以通过宿主保存的记录去重。（[476d0b4d](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/476d0b4d139999b854d48ff8d0b0e180a731a381)）
 - ACP、Antigravity、Claude Code 和 Codex 可以显示表单与外部授权请求，并在授权完成后关闭提示。（[#2](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/2)）

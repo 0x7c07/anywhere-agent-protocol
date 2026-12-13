@@ -4,6 +4,7 @@ First-party native AAP adapter for Codex, driven through the `codex app-server` 
 
 - Threads are sessions: the session id is the Codex thread id, so sessions started by the Codex CLI or app show up and their history replays
 - Send / queue / steer / interrupt, fork, rename, delete
+- Hosts can opt in with `shouldAutoTitle(sessionId)`. After a new unnamed session's first successful turn, `thread/sample` makes one extra request with the current model and context, without adding a turn. The adapter checks the host preference and existing name before saving with `thread/name/set`. Manual names take precedence. If sampling is unavailable or fails, the preview stays in place.
 - Command and file-change approvals become AAP interactions
 - Input requests respect Codex's `isBlocking` flag. Non-blocking RPCs remain answerable after the turn ends until Codex resolves the request or closes the thread.
 - Async messages with questions appear as non-blocking forms. A reply steers a running turn or starts a new one. History restores unanswered questions and shows readable answers.
