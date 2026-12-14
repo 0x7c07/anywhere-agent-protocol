@@ -382,6 +382,79 @@ describe('ClaudeAgentAdapter — compaction', () => {
     const userItems = snap.turns.flatMap((t) => t.items).filter((item) => item.type === 'user');
     assert.ok(!userItems.some((item) => item.type === 'user' && item.parts.some((part) => part.type === 'text' && part.text.includes('continued from'))));
   });
+
+  it('shows live running compaction status from system/status compacting and transitions in-place on compact_boundary', async () => {
+    const h = await setup();
+    let releaseBoundary!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseBoundary = r;
+    });
+    h.fake.handler = async (q, user) => {
+      q.emit({ type: 'system', subtype: 'status', status: 'compacting', uuid: 'st1' });
+      await gate;
+      q.emit({ type: 'system', subtype: 'status', status: null, uuid: 'st2' });
+      q.emit({
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: 'b1',
+        compact_metadata: { trigger: 'auto', pre_tokens: 162000, post_tokens: 19500 },
+      });
+      q.emit({
+        type: 'user',
+        uuid: 's1',
+        isCompactSummary: true,
+        message: { role: 'user', content: 'This session is being continued from a previous conversation that ran out of context.\n\nSummary:\n- auto compacted cleanly' },
+      });
+      q.reply(user, 'continuing');
+    };
+
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('go') } }, ctx);
+    const during = await waitFor(
+      () => snapshot(h, session.id),
+      (s) => s.turns.flatMap((t) => t.items).some((it) => it.type === 'notice' && it.kind === 'compaction' && it.ext?.['aap/status'] === 'running'),
+      'running compaction notice',
+    );
+    const runningNotices = during.turns.flatMap((t) => t.items).filter((it) => it.type === 'notice' && it.kind === 'compaction');
+    assert.equal(runningNotices.length, 1);
+    const runningId = runningNotices[0]!.id;
+
+    releaseBoundary();
+    const snap = await idle(h, session.id);
+    const notices = snap.turns.flatMap((t) => t.items).filter((it) => it.type === 'notice' && it.kind === 'compaction');
+    assert.equal(notices.length, 1, 'status compacting + compact_boundary + summary must update a single notice in place');
+    const finalNotice = notices[0]!;
+    assert.ok(finalNotice.type === 'notice');
+    assert.equal(finalNotice.id, runningId);
+    assert.equal(finalNotice.ext?.['aap/status'], 'completed');
+    assert.equal(finalNotice.ext?.['aap/compaction_trigger'], 'auto');
+    assert.deepEqual(finalNotice.ext?.['aa/compaction'], { tokens_before: 162000, tokens_after: 19500 });
+    assert.match(String(finalNotice.detail), /auto compacted cleanly/);
+  });
+
+  it('settles a running compaction notice to failed/cancelled if the turn ends without compact_boundary', async () => {
+    const h = await setup();
+    let releaseFail!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseFail = r;
+    });
+    h.fake.handler = async (q) => {
+      q.emit({ type: 'system', subtype: 'status', status: 'compacting', uuid: 'st1' });
+      await gate;
+      q.emit({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['compaction failed'] });
+    };
+
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('/compact') } }, ctx);
+    await waitFor(
+      () => snapshot(h, session.id),
+      (s) => s.turns.flatMap((t) => t.items).some((it) => it.type === 'notice' && it.kind === 'compaction' && it.ext?.['aap/status'] === 'running'),
+      'running compaction notice before failure',
+    );
+    releaseFail();
+    const snap = await idle(h, session.id);
+    const notice = snap.turns.flatMap((t) => t.items).find((it) => it.type === 'notice' && it.kind === 'compaction');
+    assert.ok(notice && notice.type === 'notice');
+    assert.equal(notice.ext?.['aap/status'], 'failed');
+  });
 });
 
 describe('ClaudeAgentAdapter — interactions', () => {

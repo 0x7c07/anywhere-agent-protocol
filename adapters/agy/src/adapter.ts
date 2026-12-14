@@ -93,9 +93,12 @@ import {
   readBrainSubagentSlot,
   readChildConversationIdsSync,
   readStoreIndex,
+  readTranscriptCheckpointsTail,
   readTranscriptFile,
+  readTranscriptFileSizeSync,
   readTranscriptLastModel,
   readTranscriptMetadata,
+  resolveTranscriptPathSync,
   watchDirectoriesDebounced,
   writeAgySettingsPreset,
   writeAnnotationPatch,
@@ -198,8 +201,48 @@ interface ManagedTurnAccumulator {
   /** True when this turn was triggered by `/compact` (or `compact_context`), so we emit & enrich a compaction notice. */
   isCompactTurn?: boolean;
   compactionNoticeId?: ID;
+  compactionTrigger?: "manual" | "auto";
   tokensBeforeCompact?: number;
+  lastCompletedCompactionNotice?: { id: ID; seq: number; tokensBefore?: number; trigger?: "manual" | "auto" };
   startedAtMs?: number;
+}
+
+type AapCompactionStatus = "running" | "completed" | "failed" | "cancelled";
+
+function parseAgyCompactionStatus(raw: unknown): AapCompactionStatus {
+  if (typeof raw !== "string") return "completed";
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === "running" ||
+    normalized === "in_progress" ||
+    normalized === "started" ||
+    normalized === "pending" ||
+    normalized === "generating"
+  ) {
+    return "running";
+  }
+  if (normalized === "failed" || normalized === "error") return "failed";
+  if (normalized === "cancelled" || normalized === "canceled" || normalized === "interrupted") return "cancelled";
+  return "completed";
+}
+
+function parseAgyCompactionTrigger(raw: unknown): "manual" | "auto" | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "manual" || normalized === "auto") return normalized;
+  return undefined;
+}
+
+function compactionTitleForStatus(status: AapCompactionStatus, explicit?: unknown): string {
+  if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+  if (status === "running") return "Compacting context";
+  if (status === "failed") return "Context compaction failed";
+  if (status === "cancelled") return "Context compaction stopped";
+  return "Conversation compacted";
+}
+
+function positiveIntOrUndefined(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : undefined;
 }
 
 function isCompactUserText(text: string): boolean {
@@ -358,6 +401,14 @@ interface ManagedSessionState {
   hydratedBrainSlots: Set<ID>;
   slotWatchers: number;
   slotWatchStop: (() => void) | null;
+  transcriptTailPath: string | null;
+  transcriptTailOffset: number;
+  seenLiveCheckpointSteps: Set<number>;
+  liveCompactionWatchStop: (() => void) | null;
+  liveCompactionPollTimer: ReturnType<typeof setInterval> | null;
+  liveCompactionPollInFlight: boolean;
+  lastContextUsedTokens?: number;
+  pendingDropTokensBefore?: number;
 }
 
 interface CreateSessionMeta {
@@ -593,6 +644,10 @@ export class AgyAgentAdapter implements AapHandler {
   async close(): Promise<void> {
     this.flushPendingDeltas();
     this.discardPendingDeltas();
+    for (const st of this.managedSessions.values()) {
+      this.stopLiveCompactionWatcher(st);
+      this.disposeSlotWatcher(st);
+    }
     this.closed = true;
     await this.pool.close();
   }
@@ -1021,6 +1076,12 @@ export class AgyAgentAdapter implements AapHandler {
       hydratedBrainSlots: new Set(),
       slotWatchers: 0,
       slotWatchStop: null,
+      transcriptTailPath: null,
+      transcriptTailOffset: 0,
+      seenLiveCheckpointSteps: new Set(),
+      liveCompactionWatchStop: null,
+      liveCompactionPollTimer: null,
+      liveCompactionPollInFlight: false,
     };
     this.managedSessions.set(sessionId, st);
     this.engine.registerSession(this.buildSessionObject(st, meta.updatedAt ?? now), {
@@ -1221,7 +1282,10 @@ export class AgyAgentAdapter implements AapHandler {
   protected removeManagedSession(sessionId: ID): void {
     this.discardPendingDeltas(sessionId);
     const st = this.managedSessions.get(sessionId);
-    if (st) this.disposeSlotWatcher(st);
+    if (st) {
+      this.stopLiveCompactionWatcher(st);
+      this.disposeSlotWatcher(st);
+    }
     this.managedSessions.delete(sessionId);
     this.listedIds.delete(sessionId);
     if (this.engine.hasSession(sessionId)) this.engine.deleteSession(sessionId);
@@ -1609,12 +1673,28 @@ export class AgyAgentAdapter implements AapHandler {
         break;
       }
       case "usage_update": {
+        const prevUsed = this.engine.getSession(st.sessionId).usage?.context_used_tokens;
+        const nextUsed = typeof raw.used === "number" ? Math.max(0, Math.trunc(raw.used)) : undefined;
         this.applyUsageToSession(st.sessionId, {
-          ...(typeof raw.used === "number" ? { context_used_tokens: Math.max(0, Math.trunc(raw.used)) } : {}),
+          ...(nextUsed !== undefined ? { context_used_tokens: nextUsed } : {}),
           ...(typeof raw.size === "number" && raw.size > 0
             ? { context_limit_tokens: Math.trunc(raw.size) }
             : {}),
         });
+        if (!slotId && nextUsed !== undefined) {
+          const acc = st.activeTurn;
+          if (acc?.lastCompletedCompactionNotice) {
+            this.patchCompactionNoticeTokensAfter(st, acc.turnId, acc.lastCompletedCompactionNotice, nextUsed);
+          }
+          if (st.running && prevUsed !== undefined && nextUsed < prevUsed) {
+            // Preserve the pre-drop context token count until the async transcript tail read finishes.
+            st.pendingDropTokensBefore = Math.max(st.pendingDropTokensBefore ?? 0, prevUsed);
+            void this.pollLiveTranscriptCheckpoints(st);
+          } else if (prevUsed !== undefined && nextUsed >= prevUsed) {
+            st.pendingDropTokensBefore = undefined;
+          }
+          st.lastContextUsedTokens = nextUsed;
+        }
         break;
       }
       case "session_info_update": {
@@ -1635,13 +1715,34 @@ export class AgyAgentAdapter implements AapHandler {
       case "checkpoint": {
         this.flushPendingDeltas(st.sessionId, slotId);
         const acc = this.ensureTurnAccumulator(st, slotId);
-        const noticeId = acc.compactionNoticeId ?? `cmp_${acc.turnId}`;
+        const status = parseAgyCompactionStatus(raw.status ?? raw.state);
+        const trigger = parseAgyCompactionTrigger(raw.trigger ?? raw.compactionTrigger);
+        const tokensBefore =
+          positiveIntOrUndefined(raw.tokensBefore ?? raw.tokens_before ?? raw.pre_tokens) ??
+          acc.tokensBeforeCompact ??
+          st.lastContextUsedTokens;
+        const tokensAfter = positiveIntOrUndefined(raw.tokensAfter ?? raw.tokens_after ?? raw.post_tokens);
+        const summary = extractAgyCompactionSummary(raw.summary ?? raw.detail ?? raw.content);
+
+        // Reuse an active in-progress notice when updating it, but allocate a fresh id if the previous one settled.
+        let noticeId = acc.compactionNoticeId;
+        if (!noticeId) {
+          const existingBase = this.engine.getItem(st.sessionId, acc.turnId, `cmp_${acc.turnId}`, slotId);
+          noticeId = existingBase ? `cmp_${acc.turnId}_${this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId)}` : `cmp_${acc.turnId}`;
+        }
         const existing = this.engine.getItem(st.sessionId, acc.turnId, noticeId, slotId);
         const seq = existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-        const summary = extractAgyCompactionSummary(raw.summary ?? raw.detail ?? raw.content);
-        const title =
-          typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Conversation compacted";
-        acc.compactionNoticeId = noticeId;
+        const title = compactionTitleForStatus(status, raw.title);
+        const nextExt: Record<string, unknown> = {
+          ...(existing?.ext ?? {}),
+          "aap/status": status,
+          ...(trigger ?? acc.compactionTrigger ? { "aap/compaction_trigger": trigger ?? acc.compactionTrigger } : {}),
+          ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
+          ...(tokensAfter !== undefined ? { "aap/tokens_after": tokensAfter } : {}),
+          ...(tokensBefore !== undefined && tokensAfter !== undefined
+            ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+            : {}),
+        };
         if (!existing) acc.itemCount += 1;
         acc.hasNonUser = true;
         this.engine.upsertItem(
@@ -1654,10 +1755,25 @@ export class AgyAgentAdapter implements AapHandler {
             kind: "compaction",
             title,
             ...(summary ? { detail: summary } : existing?.type === "notice" && existing.detail ? { detail: existing.detail } : {}),
-            ...(existing?.ext ? { ext: existing.ext } : {}),
+            ext: nextExt,
           },
           { slotId, ...(st.replaying ? { silent: true } : {}) },
         );
+        if (status === "running") {
+          acc.compactionNoticeId = noticeId;
+          if (trigger) acc.compactionTrigger = trigger;
+          if (tokensBefore !== undefined) acc.tokensBeforeCompact = tokensBefore;
+        } else {
+          if (acc.compactionNoticeId === noticeId) acc.compactionNoticeId = undefined;
+          if (status === "completed") {
+            acc.lastCompletedCompactionNotice = {
+              id: noticeId,
+              seq,
+              ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+              ...(trigger ? { trigger } : {}),
+            };
+          }
+        }
         break;
       }
       default:
@@ -2406,6 +2522,10 @@ export class AgyAgentAdapter implements AapHandler {
     if (turns.length === 0) return;
 
     const checkpoints: TranscriptCheckpoint[] = transcript?.checkpoints ?? [];
+    for (const cp of checkpoints) {
+      st.seenLiveCheckpointSteps.add(cp.stepIndex);
+    }
+    this.syncTranscriptTailBaseline(st);
     const usedCheckpoints = new Set<number>();
 
     // Index turns that contain a user message. `transcript.jsonl` is append-only (it retains
@@ -2556,6 +2676,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.lazyBrainSlots.clear();
     st.hydratedBrainSlots.clear();
     st.running = false;
+    st.pendingDropTokensBefore = undefined;
     st.activePrompts.clear();
     this.discardPendingDeltas(st.sessionId);
     this.engine.resetTimelineEpoch(st.sessionId, []);
@@ -3436,6 +3557,9 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeMessageItemId = undefined;
     acc.activeThoughtItemId = undefined;
     acc.pendingLiveUserEchoItemIds.push(itemId);
+    if (isCompactCommandInput(input)) {
+      this.openManualCompactionNotice(st, acc);
+    }
 
     // `agy acp` steers an active turn by accepting another `session/prompt` on the same session:
     // the server immediately resolves the superseded prompt with `end_turn` and transfers turn
@@ -3486,33 +3610,21 @@ export class AgyAgentAdapter implements AapHandler {
     });
 
     const isCompact = isCompactCommandInput(input);
-    const tokensBeforeCompact = isCompact
-      ? this.engine.getSession(st.sessionId).usage?.context_used_tokens
-      : undefined;
     const startedAtMs = Date.now();
+    this.syncTranscriptTailBaseline(st);
 
     const acc = this.newAccumulator(turnId);
     acc.activeUserItemId = userItemId;
     acc.pendingLiveUserEchoItemIds.push(userItemId);
     acc.startedAtMs = startedAtMs;
     if (isCompact) {
-      acc.isCompactTurn = true;
-      acc.tokensBeforeCompact = tokensBeforeCompact;
-      const noticeId = `cmp_${turnId}`;
-      const noticeSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
-      this.engine.upsertItem(st.sessionId, turnId, {
-        id: noticeId,
-        seq: noticeSeq,
-        type: "notice",
-        kind: "compaction",
-        title: "Conversation compacted",
-      });
-      acc.compactionNoticeId = noticeId;
+      this.openManualCompactionNotice(st, acc);
     }
     st.activeTurn = acc;
     const promptKey = `prompt_${randomUUID()}`;
     st.activePrompts.add(promptKey);
     st.running = true;
+    this.startLiveCompactionWatcher(st);
     this.persistSessionHeader(st, undefined, "running");
 
     void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
@@ -3549,45 +3661,324 @@ export class AgyAgentAdapter implements AapHandler {
     this.finishTurn(st, stopReason);
   }
 
+  protected syncTranscriptTailBaseline(st: ManagedSessionState): void {
+    const resolved = resolveTranscriptPathSync(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
+    if (resolved && resolved !== st.transcriptTailPath) {
+      st.transcriptTailPath = resolved;
+      st.transcriptTailOffset = readTranscriptFileSizeSync(resolved);
+    } else if (resolved) {
+      // Advance baseline if transcript grew while idle (e.g., hydration already reconciled historical checkpoints).
+      const currentSize = readTranscriptFileSizeSync(resolved);
+      if (currentSize > st.transcriptTailOffset) {
+        st.transcriptTailOffset = currentSize;
+      }
+    }
+  }
+
+  protected openManualCompactionNotice(st: ManagedSessionState, acc: ManagedTurnAccumulator): void {
+    const tokensBefore = this.engine.getSession(st.sessionId).usage?.context_used_tokens ?? st.lastContextUsedTokens;
+    acc.isCompactTurn = true;
+    acc.compactionTrigger = "manual";
+    acc.tokensBeforeCompact = tokensBefore;
+    const noticeSeq = this.engine.allocateItemSeq(st.sessionId, acc.turnId);
+    const baseId = `cmp_${acc.turnId}`;
+    const existingBase = this.engine.getItem(st.sessionId, acc.turnId, baseId);
+    const noticeId = existingBase ? `${baseId}_${noticeSeq}` : baseId;
+    const ext: Record<string, unknown> = {
+      "aap/status": "running",
+      "aap/compaction_trigger": "manual",
+      ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
+    };
+    this.engine.upsertItem(st.sessionId, acc.turnId, {
+      id: noticeId,
+      seq: noticeSeq,
+      type: "notice",
+      kind: "compaction",
+      title: "Compacting context",
+      ext,
+    });
+    acc.compactionNoticeId = noticeId;
+    acc.itemCount += 1;
+    acc.hasNonUser = true;
+  }
+
+  protected settleRunningCompactionNotice(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    outcome: "completed" | "failed" | "cancelled",
+    opts?: { summary?: string; tokensAfter?: number; tokensBefore?: number; trigger?: "manual" | "auto" },
+  ): ID | undefined {
+    const noticeId = acc.compactionNoticeId;
+    if (!noticeId) return undefined;
+    const turn = this.engine.getTurn(st.sessionId, acc.turnId);
+    const existing = turn?.items.find((it) => it.id === noticeId);
+    if (!existing || existing.type !== "notice") {
+      acc.compactionNoticeId = undefined;
+      return undefined;
+    }
+    const tokensBefore =
+      opts?.tokensBefore ??
+      acc.tokensBeforeCompact ??
+      positiveIntOrUndefined(existing.ext?.["aap/tokens_before"]);
+    const tokensAfter =
+      outcome === "completed"
+        ? (opts?.tokensAfter ?? this.engine.getSession(st.sessionId).usage?.context_used_tokens)
+        : undefined;
+    const trigger = opts?.trigger ?? acc.compactionTrigger ?? parseAgyCompactionTrigger(existing.ext?.["aap/compaction_trigger"]);
+    const nextExt: Record<string, unknown> = {
+      ...(existing.ext ?? {}),
+      "aap/status": outcome,
+      ...(trigger ? { "aap/compaction_trigger": trigger } : {}),
+      ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
+      ...(tokensAfter !== undefined ? { "aap/tokens_after": tokensAfter } : {}),
+      ...(tokensBefore !== undefined && tokensAfter !== undefined
+        ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+        : {}),
+    };
+    this.engine.upsertItem(st.sessionId, acc.turnId, {
+      ...existing,
+      title: compactionTitleForStatus(outcome),
+      ...(opts?.summary ? { detail: opts.summary } : existing.detail ? { detail: existing.detail } : {}),
+      ext: nextExt,
+    });
+    acc.compactionNoticeId = undefined;
+    if (outcome === "completed") {
+      acc.lastCompletedCompactionNotice = {
+        id: noticeId,
+        seq: existing.seq,
+        ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+        ...(trigger ? { trigger } : {}),
+      };
+    }
+    return noticeId;
+  }
+
+  protected patchCompactionNoticeTokensAfter(
+    st: ManagedSessionState,
+    turnId: ID,
+    ref: { id: ID; seq: number; tokensBefore?: number; trigger?: "manual" | "auto" },
+    tokensAfter: number,
+  ): void {
+    const existing = this.engine.getItem(st.sessionId, turnId, ref.id);
+    if (!existing || existing.type !== "notice") return;
+    const tokensBefore = ref.tokensBefore ?? positiveIntOrUndefined(existing.ext?.["aap/tokens_before"]);
+    if (tokensBefore !== undefined && tokensAfter >= tokensBefore) return;
+    const prevAfter = positiveIntOrUndefined(existing.ext?.["aap/tokens_after"]);
+    if (prevAfter === tokensAfter) return;
+    const nextExt: Record<string, unknown> = {
+      ...(existing.ext ?? {}),
+      ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
+      "aap/tokens_after": tokensAfter,
+      ...(tokensBefore !== undefined
+        ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+        : {}),
+    };
+    this.engine.upsertItem(st.sessionId, turnId, {
+      ...existing,
+      ext: nextExt,
+    });
+  }
+
+  protected applyLiveTranscriptCheckpoint(
+    st: ManagedSessionState,
+    turnId: ID,
+    cp: TranscriptCheckpoint,
+  ): void {
+    if (st.seenLiveCheckpointSteps.has(cp.stepIndex)) return;
+    st.seenLiveCheckpointSteps.add(cp.stepIndex);
+    const turn = this.engine.getTurn(st.sessionId, turnId);
+    if (!turn) return;
+    const outcome: "completed" | "failed" | "cancelled" =
+      cp.status === "ERROR"
+        ? "failed"
+        : cp.status === "CANCELED" || cp.status === "INTERRUPTED"
+          ? "cancelled"
+          : "completed";
+
+    const acc = st.activeTurn?.turnId === turnId ? st.activeTurn : null;
+    if (acc?.compactionNoticeId) {
+      this.settleRunningCompactionNotice(st, acc, outcome, {
+        ...(cp.summary ? { summary: cp.summary } : {}),
+        ...(cp.preTokens !== undefined && acc.tokensBeforeCompact === undefined ? { tokensBefore: cp.preTokens } : {}),
+      });
+      return;
+    }
+
+    // Check if an existing settled notice on this turn (e.g., from manual /compact) just needs its summary backfilled.
+    const bareManual = turn.items.find(
+      (it) => it.type === "notice" && it.kind === "compaction" && !it.detail && it.id.startsWith("cmp_"),
+    );
+    if (bareManual && bareManual.type === "notice" && cp.summary) {
+      this.engine.upsertItem(st.sessionId, turnId, {
+        ...bareManual,
+        detail: cp.summary,
+      });
+      return;
+    }
+
+    const noticeId = `cp_${cp.stepIndex}`;
+    if (turn.items.some((it) => it.id === noticeId)) return;
+
+    this.flushPendingDeltas(st.sessionId);
+    const currentUsed = this.engine.getSession(st.sessionId).usage?.context_used_tokens;
+    const tokensBefore =
+      st.pendingDropTokensBefore ??
+      (st.lastContextUsedTokens !== undefined &&
+      currentUsed !== undefined &&
+      st.lastContextUsedTokens > currentUsed
+        ? st.lastContextUsedTokens
+        : undefined) ??
+      cp.preTokens ??
+      st.lastContextUsedTokens;
+    st.pendingDropTokensBefore = undefined;
+    const tokensAfter =
+      outcome === "completed" &&
+      currentUsed !== undefined &&
+      tokensBefore !== undefined &&
+      currentUsed < tokensBefore
+        ? currentUsed
+        : undefined;
+    const seq = this.engine.allocateItemSeq(st.sessionId, turnId);
+    const ext: Record<string, unknown> = {
+      "aap/status": outcome,
+      "aap/compaction_trigger": "auto",
+      ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
+      ...(tokensAfter !== undefined ? { "aap/tokens_after": tokensAfter } : {}),
+      ...(tokensBefore !== undefined && tokensAfter !== undefined
+        ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+        : {}),
+    };
+    this.engine.upsertItem(st.sessionId, turnId, {
+      id: noticeId,
+      seq,
+      type: "notice",
+      kind: "compaction",
+      title: compactionTitleForStatus(outcome),
+      ...(cp.summary ? { detail: cp.summary } : {}),
+      ext,
+    });
+    if (acc) {
+      acc.itemCount += 1;
+      acc.hasNonUser = true;
+      if (outcome === "completed") {
+        acc.lastCompletedCompactionNotice = {
+          id: noticeId,
+          seq,
+          ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+          trigger: "auto",
+        };
+      }
+    }
+  }
+
+  protected async pollLiveTranscriptCheckpoints(
+    st: ManagedSessionState,
+    opts?: { turnId?: ID; retryOnce?: boolean },
+  ): Promise<void> {
+    if (this.closed || this.managedSessions.get(st.sessionId) !== st) return;
+    if (st.liveCompactionPollInFlight && !opts?.turnId) return;
+    const targetTurnId = opts?.turnId ?? st.activeTurn?.turnId;
+    if (!targetTurnId) return;
+
+    st.liveCompactionPollInFlight = true;
+    try {
+      const scanOnce = async (): Promise<number> => {
+        let transcriptPath = st.transcriptTailPath;
+        if (!transcriptPath) {
+          transcriptPath = resolveTranscriptPathSync(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
+          if (transcriptPath) {
+            st.transcriptTailPath = transcriptPath;
+            st.transcriptTailOffset = 0;
+          }
+        }
+        if (!transcriptPath) return 0;
+        const { nextOffset, checkpoints } = await readTranscriptCheckpointsTail(
+          transcriptPath,
+          st.transcriptTailOffset,
+        );
+        if (this.closed || this.managedSessions.get(st.sessionId) !== st) return 0;
+        st.transcriptTailOffset = nextOffset;
+        for (const cp of checkpoints) {
+          this.applyLiveTranscriptCheckpoint(st, targetTurnId, cp);
+        }
+        return checkpoints.length;
+      };
+
+      const found = await scanOnce();
+      if (found === 0 && opts?.retryOnce) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 250);
+          timer.unref?.();
+        });
+        if (!this.closed && this.managedSessions.get(st.sessionId) === st) {
+          await scanOnce();
+        }
+      }
+    } catch {
+      // Best-effort live transcript polling must never break the active turn.
+    } finally {
+      st.liveCompactionPollInFlight = false;
+    }
+  }
+
+  protected startLiveCompactionWatcher(st: ManagedSessionState): void {
+    this.stopLiveCompactionWatcher(st);
+    const logsDirs = this.appDataDirs().map((dir) =>
+      path.join(this.geminiDir, dir, "brain", st.sessionId, ".system_generated", "logs"),
+    );
+    st.liveCompactionWatchStop = watchDirectoriesDebounced(
+      logsDirs,
+      () => {
+        if (st.running) void this.pollLiveTranscriptCheckpoints(st);
+      },
+      150,
+    );
+    st.liveCompactionPollTimer = setInterval(() => {
+      if (st.running) void this.pollLiveTranscriptCheckpoints(st);
+    }, 1000);
+    st.liveCompactionPollTimer.unref?.();
+  }
+
+  protected stopLiveCompactionWatcher(st: ManagedSessionState): void {
+    if (st.liveCompactionPollTimer) {
+      clearInterval(st.liveCompactionPollTimer);
+      st.liveCompactionPollTimer = null;
+    }
+    st.liveCompactionWatchStop?.();
+    st.liveCompactionWatchStop = null;
+  }
+
   protected finishTurn(st: ManagedSessionState, stopReason?: string): void {
     this.flushPendingDeltas(st.sessionId);
+    this.stopLiveCompactionWatcher(st);
     const acc = st.activeTurn;
     st.activeTurn = null;
     if (acc) {
       const turn = this.engine.getTurn(st.sessionId, acc.turnId);
       if (turn && turn.status === "running") {
         const cancelled = stopReason === "cancelled" || stopReason === "canceled";
-        if (acc.isCompactTurn && !cancelled) {
-          const noticeId = acc.compactionNoticeId ?? `cmp_${acc.turnId}`;
+        if (acc.compactionNoticeId) {
+          this.settleRunningCompactionNotice(st, acc, cancelled ? "cancelled" : "completed");
+        } else if (acc.isCompactTurn && !cancelled) {
+          // Ensure a manual `/compact` turn always has its compaction notice settled with final token delta.
+          const noticeId = `cmp_${acc.turnId}`;
           const existing = turn.items.find((it) => it.id === noticeId);
           const tokensAfter = this.engine.getSession(st.sessionId).usage?.context_used_tokens;
-          const compactionExt =
-            acc.tokensBeforeCompact != null && tokensAfter != null
-              ? {
-                  ...(existing?.ext ?? {}),
-                  "aa/compaction": {
-                    tokens_before: acc.tokensBeforeCompact,
-                    tokens_after: tokensAfter,
-                  },
-                }
-              : existing?.ext;
-          const seq = existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId);
-          this.engine.upsertItem(st.sessionId, acc.turnId, {
-            id: noticeId,
-            seq,
-            type: "notice",
-            kind: "compaction",
-            title: existing?.type === "notice" ? existing.title : "Conversation compacted",
-            ...(existing?.type === "notice" && existing.detail ? { detail: existing.detail } : {}),
-            ...(compactionExt ? { ext: compactionExt } : {}),
+          if (existing && existing.type === "notice" && tokensAfter !== undefined) {
+            this.patchCompactionNoticeTokensAfter(
+              st,
+              acc.turnId,
+              { id: noticeId, seq: existing.seq, ...(acc.tokensBeforeCompact !== undefined ? { tokensBefore: acc.tokensBeforeCompact } : {}) },
+              tokensAfter,
+            );
+          }
+        }
+        if (!cancelled) {
+          // Catch any CHECKPOINT written right at the end of a manual `/compact` or auto-compacted turn.
+          void this.pollLiveTranscriptCheckpoints(st, {
+            turnId: acc.turnId,
+            retryOnce: Boolean(acc.isCompactTurn),
           });
-          void this.enrichLiveCompactionFromTranscript(
-            st,
-            acc.turnId,
-            noticeId,
-            acc.startedAtMs ?? Date.now(),
-            compactionExt,
-          );
         }
         const refreshedTurn = this.engine.getTurn(st.sessionId, acc.turnId) ?? turn;
         this.engine.upsertTurn(st.sessionId, {
@@ -3598,61 +3989,11 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     st.running = false;
+    st.pendingDropTokensBefore = undefined;
     this.cancelPendingInteractions(st.sessionId);
     this.persistSessionHeader(st, undefined, "idle");
     this.maybeRecyclePendingWorker(st);
     void this.drainQueue(st);
-  }
-
-  /**
-   * After a live `/compact` turn resolves, reads the newly written `CHECKPOINT` summary from
-   * `transcript.jsonl` (retrying once if Antigravity flushes the log slightly after the RPC reply)
-   * so the compaction card's expandable summary populates without requiring a session reload.
-   */
-  protected async enrichLiveCompactionFromTranscript(
-    st: ManagedSessionState,
-    turnId: ID,
-    noticeId: ID,
-    startedAtMs: number,
-    compactionExt?: Record<string, unknown>,
-  ): Promise<void> {
-    const pickFreshSummary = (parsed: ParsedTranscriptMetadata): string | undefined => {
-      for (let i = parsed.checkpoints.length - 1; i >= 0; i--) {
-        const cp = parsed.checkpoints[i]!;
-        if (!cp.summary) continue;
-        const cpTime = cp.createdAt ? Date.parse(cp.createdAt) : Number.NaN;
-        if (Number.isFinite(cpTime) && cpTime >= startedAtMs - 5_000) {
-          return cp.summary;
-        }
-      }
-      return undefined;
-    };
-
-    try {
-      let parsed = await this.readTranscriptMetadataFallback(st);
-      if (!parsed) return;
-      let summary = pickFreshSummary(parsed);
-      if (!summary) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 250);
-          timer.unref?.();
-        });
-        if (this.managedSessions.get(st.sessionId) !== st) return;
-        parsed = await this.readTranscriptMetadataFallback(st);
-        summary = parsed ? pickFreshSummary(parsed) : undefined;
-      }
-      if (!summary || this.managedSessions.get(st.sessionId) !== st) return;
-      const turn = this.engine.getTurn(st.sessionId, turnId);
-      const existing = turn?.items.find((it) => it.id === noticeId);
-      if (!turn || !existing || existing.type !== "notice") return;
-      this.engine.upsertItem(st.sessionId, turnId, {
-        ...existing,
-        detail: summary,
-        ...(compactionExt ? { ext: compactionExt } : {}),
-      });
-    } catch {
-      // Best-effort enrichment: the compaction notice itself is already visible.
-    }
   }
 
   protected failPrompt(st: ManagedSessionState, turnId: ID, promptKey: ID, err: unknown): void {
@@ -3660,6 +4001,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (st.activeTurn?.turnId !== turnId) return;
     if (st.activePrompts.size > 0) return;
     this.flushPendingDeltas(st.sessionId);
+    this.stopLiveCompactionWatcher(st);
     const acc = st.activeTurn;
     st.activeTurn = null;
     const mapped = agyErrorToAapError(err);
@@ -3671,8 +4013,12 @@ export class AgyAgentAdapter implements AapHandler {
       const turn = this.engine.getTurn(st.sessionId, acc.turnId);
       if (turn) {
         const cancelled = mapped.code === "cancelled";
+        if (acc.compactionNoticeId) {
+          this.settleRunningCompactionNotice(st, acc, cancelled ? "cancelled" : "failed");
+        }
+        const refreshedTurn = this.engine.getTurn(st.sessionId, acc.turnId) ?? turn;
         this.engine.upsertTurn(st.sessionId, {
-          ...turn,
+          ...refreshedTurn,
           status: cancelled ? "interrupted" : "error",
           ended_at: new Date().toISOString(),
           ...(cancelled ? {} : { error: classifyAgyDomainError(err) }),
@@ -3680,6 +4026,7 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     st.running = false;
+    st.pendingDropTokensBefore = undefined;
     this.cancelPendingInteractions(st.sessionId);
     this.persistSessionHeader(st, undefined, "idle");
     this.maybeRecyclePendingWorker(st);
@@ -3791,12 +4138,18 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     this.flushPendingDeltas(st.sessionId);
+    this.stopLiveCompactionWatcher(st);
     this.cancelPendingInteractions(st.sessionId);
     if (st.activeTurn) {
-      const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+      const acc = st.activeTurn;
+      const turn = this.engine.getTurn(st.sessionId, acc.turnId);
       if (turn && turn.status === "running") {
+        if (acc.compactionNoticeId) {
+          this.settleRunningCompactionNotice(st, acc, "cancelled");
+        }
+        const refreshedTurn = this.engine.getTurn(st.sessionId, acc.turnId) ?? turn;
         this.engine.upsertTurn(st.sessionId, {
-          ...turn,
+          ...refreshedTurn,
           status: "interrupted",
           ended_at: new Date().toISOString(),
         });
@@ -3805,6 +4158,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
     st.activePrompts.clear();
     st.running = false;
+    st.pendingDropTokensBefore = undefined;
     this.persistSessionHeader(st, undefined, "idle");
     this.maybeRecyclePendingWorker(st);
   }

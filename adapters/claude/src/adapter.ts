@@ -290,8 +290,15 @@ interface SessionState {
   live: LiveQuery | null;
   starting: Promise<LiveQuery> | null;
   turn: { id: ID; interrupted: boolean } | null;
-  /** The compaction notice the boundary already opened, so the summary that follows fills it in instead of adding another. */
-  compactionNotice?: { id: string; seq: number; target: Target };
+  /** The active or boundary-opened compaction notice, so running -> boundary -> summary update one timeline card. */
+  compactionNotice?: {
+    id: string;
+    seq: number;
+    target: Target;
+    status: "running" | "completed";
+    statusCleared?: boolean;
+    ext: Record<string, unknown>;
+  };
   /** User messages handed to Claude that no `result` has answered yet. */
   outstanding: Set<string>;
   /** Early-finished turns (closed after `message_stop` with `stop_reason === "end_turn"`) whose delayed `result` has not arrived yet. */
@@ -2202,7 +2209,13 @@ export class ClaudeAgentAdapter implements AapHandler {
     return this.engine.allocateItemSeq(st.id, target.turnId, target.slotId);
   }
 
-  protected notice(st: SessionState, kind: string, title: string, detail?: string): { id: string; seq: number; target: Target } {
+  protected notice(
+    st: SessionState,
+    kind: string,
+    title: string,
+    detail?: string,
+    ext?: Record<string, unknown>,
+  ): { id: string; seq: number; target: Target } {
     const wasIdle = !st.turn;
     const target = this.target(st, null);
     const item: TimelineItem = {
@@ -2212,10 +2225,106 @@ export class ClaudeAgentAdapter implements AapHandler {
       kind,
       title,
       ...(detail ? { detail } : {}),
+      ...(ext ? { ext } : {}),
     };
     this.upsert(st, target, item);
     if (wasIdle) this.finishTurn(st, "completed");
     return { id: item.id, seq: item.seq, target };
+  }
+
+  /**
+   * Opens an in-progress compaction indicator when Claude emits `system/status` (`status: "compacting"`),
+   * keeping the same notice id so `compact_boundary` and the summary update it cleanly in place.
+   */
+  protected openRunningCompaction(st: SessionState): void {
+    this.flush(st);
+    if (st.compactionNotice?.status === "running") {
+      st.compactionNotice.statusCleared = false;
+      return;
+    }
+    const target = this.target(st, null);
+    const id = `cmp_${randomUUID()}`;
+    const seq = this.nextSeq(st, target);
+    const ext: Record<string, unknown> = { "aap/status": "running" };
+    this.upsert(st, target, {
+      id,
+      seq,
+      type: "notice",
+      kind: "compaction",
+      title: "Compacting context",
+      ext,
+    });
+    st.compactionNotice = { id, seq, target, status: "running", statusCleared: false, ext };
+  }
+
+  /**
+   * Transitions an open running compaction notice (or opens one if the SDK skipped `status: "compacting"`)
+   * when `system/compact_boundary` arrives, capturing trigger and pre/post token counts.
+   */
+  protected completeCompactionBoundary(st: SessionState, m: Record<string, unknown>): void {
+    this.flush(st);
+    const meta = isRec(m.compact_metadata) ? m.compact_metadata : undefined;
+    const trigger = meta?.trigger === "manual" || meta?.trigger === "auto" ? meta.trigger : undefined;
+    const preTokens =
+      typeof meta?.pre_tokens === "number" && Number.isFinite(meta.pre_tokens) && meta.pre_tokens >= 0
+        ? Math.trunc(meta.pre_tokens)
+        : undefined;
+    const postTokens =
+      typeof meta?.post_tokens === "number" && Number.isFinite(meta.post_tokens) && meta.post_tokens >= 0
+        ? Math.trunc(meta.post_tokens)
+        : undefined;
+
+    const existing = st.compactionNotice?.status === "running" ? st.compactionNotice : undefined;
+    const ext: Record<string, unknown> = {
+      ...(existing?.ext ?? {}),
+      "aap/status": "completed",
+      ...(trigger ? { "aap/compaction_trigger": trigger } : {}),
+      ...(preTokens !== undefined ? { "aap/tokens_before": preTokens } : {}),
+      ...(postTokens !== undefined ? { "aap/tokens_after": postTokens } : {}),
+      ...(preTokens !== undefined && postTokens !== undefined
+        ? { "aa/compaction": { tokens_before: preTokens, tokens_after: postTokens } }
+        : {}),
+    };
+
+    if (existing) {
+      this.upsert(st, existing.target, {
+        id: existing.id,
+        seq: existing.seq,
+        type: "notice",
+        kind: "compaction",
+        title: "Context compacted",
+        ext,
+      });
+      st.compactionNotice = { ...existing, status: "completed", statusCleared: false, ext };
+      return;
+    }
+
+    const created = this.notice(st, "compaction", "Context compacted", undefined, ext);
+    st.compactionNotice = { ...created, status: "completed", ext };
+  }
+
+  protected settleRunningCompaction(
+    st: SessionState,
+    outcome: "completed" | "failed" | "cancelled",
+  ): void {
+    const opened = st.compactionNotice;
+    if (!opened || opened.status !== "running") return;
+    const title =
+      outcome === "failed"
+        ? "Context compaction failed"
+        : outcome === "cancelled"
+          ? "Context compaction stopped"
+          : "Context compacted";
+    const ext: Record<string, unknown> = { ...opened.ext, "aap/status": outcome };
+    this.upsert(st, opened.target, {
+      id: opened.id,
+      seq: opened.seq,
+      type: "notice",
+      kind: "compaction",
+      title,
+      ext,
+    });
+    st.compactionNotice = undefined;
   }
 
   /**
@@ -2226,9 +2335,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     const opened = st.compactionNotice;
     st.compactionNotice = undefined;
     if (!opened) {
-      this.notice(st, "compaction", "Context compacted", summary || undefined);
+      this.notice(st, "compaction", "Context compacted", summary || undefined, { "aap/status": "completed" });
       return;
     }
+    const ext: Record<string, unknown> = { ...opened.ext, "aap/status": "completed" };
     this.upsert(
       st,
       opened.target,
@@ -2239,6 +2349,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         kind: "compaction",
         title: "Context compacted",
         ...(summary ? { detail: summary } : {}),
+        ext,
       },
     );
   }
@@ -2471,6 +2582,9 @@ export class ClaudeAgentAdapter implements AapHandler {
       if (typeof body.stop_reason === "string") st.messageStopReason.set(messageId, body.stop_reason);
     }
     const target = this.target(st, parent);
+    if (!parent && st.compactionNotice?.status === "running" && st.compactionNotice.statusCleared) {
+      this.settleRunningCompaction(st, "completed");
+    }
     this.flush(st);
     content.forEach((block, idx) => {
       if (!isRec(block)) return;
@@ -2567,6 +2681,11 @@ export class ClaudeAgentAdapter implements AapHandler {
           st.mode = m.permissionMode;
           this.syncHeader(st);
         }
+        if (m.status === "compacting") {
+          this.openRunningCompaction(st);
+        } else if (m.status === null && st.compactionNotice?.status === "running") {
+          st.compactionNotice.statusCleared = true;
+        }
         return;
       }
       case "elicitation_complete": {
@@ -2585,7 +2704,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         return;
       }
       case "compact_boundary":
-        st.compactionNotice = this.notice(st, "compaction", "Context compacted");
+        this.completeCompactionBoundary(st, m);
         return;
       case "local_command_output": {
         const text = typeof m.content === "string" ? m.content : "";
@@ -2944,6 +3063,14 @@ export class ClaudeAgentAdapter implements AapHandler {
     if (!active) return;
     this.cancelEndTurnTimer(st);
     this.flush(st);
+    if (st.compactionNotice?.status === "running") {
+      this.settleRunningCompaction(
+        st,
+        status === "error" ? "failed" : status === "interrupted" ? "cancelled" : "completed",
+      );
+    } else if (st.compactionNotice?.target.turnId === active.id) {
+      st.compactionNotice = undefined;
+    }
     st.turn = null;
     st.outstanding.clear();
     st.blocks.clear();
