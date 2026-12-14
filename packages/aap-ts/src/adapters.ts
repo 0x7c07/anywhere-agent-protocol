@@ -99,6 +99,159 @@ export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
   return undefined;
 }
 
+const WINDOWS_CMD_SHIM_BOILERPLATE_RE =
+  /^(?:rem(?:\s|$)|::|@?echo\s+(?:on|off)$|:[a-z0-9_.-]+$|@?goto\s+[a-z0-9_.:-]+$|@?call\s+:[a-z0-9_.-]+$|@?setlocal(?:\s+[a-z]+)*$|@?endlocal$|@?exit\s+\/b(?:\s+%errorlevel%|\s+\d+)?$|@?set\s+(?:"\s*)?(?:dp0|_prog|pathext|_ret|node_exe)\s*=)/iu;
+
+const WINDOWS_CMD_SHIM_ENDLOCAL_PREFIX_RE =
+  /^endlocal\s*&\s*goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*/iu;
+
+const WINDOWS_CMD_EXE_INVOKE_RE =
+  /^@?(?:call\s+)?(?:"(?:%dp0%|%~dp0)[\\/]*([^"\r\n<>|?*]+?\.(?:exe|com))"|(?:%dp0%|%~dp0)[\\/]*([^\s"&|<>^()!?*]+?\.(?:exe|com)))\s+%\*$/iu;
+
+/**
+ * Resolves a pure pass-through Windows npm / pnpm / yarn / scoop `.cmd` or `.bat` shim that
+ * directly forwards `%*` to a native `.exe` / `.com` binary (e.g. `@anthropic-ai/claude-code`'s
+ * `claude.cmd` -> `node_modules\@anthropic-ai\claude-code\bin\claude.exe`).
+ *
+ * Returns `undefined` for JS shims, wrappers with custom `SET` environment variables, extra fixed
+ * arguments, I/O redirections, or multi-command batch scripts so those continue to run via `cmd.exe`.
+ */
+export function resolveWindowsCmdShimToExe(cmdPath: string): string | undefined {
+  if (!WINDOWS_CMD_EXT_RE.test(cmdPath)) return undefined;
+  let content: string;
+  try {
+    const stat = statSync(cmdPath);
+    if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
+    content = readFileSync(cmdPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const dir = path.dirname(cmdPath);
+  const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  let matchedRel: string | undefined;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const stripped = line.replace(WINDOWS_CMD_SHIM_ENDLOCAL_PREFIX_RE, "").trim();
+    const invokeMatch = WINDOWS_CMD_EXE_INVOKE_RE.exec(stripped);
+    if (invokeMatch) {
+      if (matchedRel !== undefined) return undefined;
+      const rel = (invokeMatch[1] ?? invokeMatch[2])?.trim();
+      if (!rel) return undefined;
+      matchedRel = rel;
+      continue;
+    }
+    if (!WINDOWS_CMD_SHIM_BOILERPLATE_RE.test(line)) {
+      return undefined;
+    }
+  }
+
+  if (!matchedRel) return undefined;
+  const normalizedRel = matchedRel.replace(/[\\/]+/gu, path.sep);
+  const candidate = path.resolve(dir, normalizedRel);
+  return isRegularFile(candidate) ? candidate : undefined;
+}
+
+export type WindowsPeCheckResult = { valid: true } | { valid: false; reason: string };
+
+/**
+ * Performs a fast, spawn-free PE header & section-bounds integrity check on a Windows `.exe`
+ * file to detect truncated or corrupted downloads (which otherwise fail with Win32 Error 193 /
+ * `ERROR_BAD_EXE_FORMAT`). Returns `{ valid: true }` on transient read errors (`EACCES`/`EBUSY`)
+ * so file locks are never misclassified as binary corruption.
+ */
+export function inspectWindowsPeExecutable(filePath: string): WindowsPeCheckResult {
+  let fd: number | undefined;
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) {
+      return { valid: false, reason: "not a regular file" };
+    }
+    if (stat.size < 64) {
+      return { valid: false, reason: `truncated executable (${stat.size} bytes)` };
+    }
+    fd = openSync(filePath, "r");
+    const dos = Buffer.alloc(64);
+    if (readSync(fd, dos, 0, 64, 0) < 64) {
+      return { valid: false, reason: `truncated DOS header (${stat.size} bytes)` };
+    }
+    if (dos[0] !== 0x4d || dos[1] !== 0x5a) {
+      return { valid: false, reason: "missing Windows MZ executable header" };
+    }
+    const peOffset = dos.readUInt32LE(0x3c);
+    if (peOffset < 64 || peOffset + 24 > stat.size) {
+      return {
+        valid: false,
+        reason: `invalid or truncated PE header (offset ${peOffset}, file size ${stat.size} bytes)`,
+      };
+    }
+    const coff = Buffer.alloc(24);
+    if (readSync(fd, coff, 0, 24, peOffset) < 24) {
+      return { valid: false, reason: `truncated PE COFF header (${stat.size} bytes)` };
+    }
+    if (coff[0] !== 0x50 || coff[1] !== 0x45 || coff[2] !== 0x00 || coff[3] !== 0x00) {
+      return { valid: false, reason: "invalid Windows PE signature" };
+    }
+    const numSections = coff.readUInt16LE(6);
+    const sizeOfOptionalHeader = coff.readUInt16LE(20);
+    if (numSections === 0) {
+      return { valid: false, reason: "PE image has zero sections" };
+    }
+    if (numSections > 512) {
+      return { valid: true };
+    }
+    const sectionTableOffset = peOffset + 24 + sizeOfOptionalHeader;
+    const sectionTableBytes = numSections * 40;
+    if (sectionTableOffset + sectionTableBytes > stat.size) {
+      return {
+        valid: false,
+        reason: `truncated PE section table (file size ${stat.size} bytes)`,
+      };
+    }
+    const sections = Buffer.alloc(sectionTableBytes);
+    if (readSync(fd, sections, 0, sectionTableBytes, sectionTableOffset) < sectionTableBytes) {
+      return {
+        valid: false,
+        reason: `truncated PE section table (file size ${stat.size} bytes)`,
+      };
+    }
+    for (let i = 0; i < numSections; i += 1) {
+      const off = i * 40;
+      const sizeOfRawData = sections.readUInt32LE(off + 16);
+      const pointerToRawData = sections.readUInt32LE(off + 20);
+      if (sizeOfRawData > 0 && pointerToRawData > 0) {
+        const sectionEnd = pointerToRawData + sizeOfRawData;
+        if (sectionEnd > stat.size) {
+          const name = sections
+            .subarray(off, off + 8)
+            .toString("ascii")
+            .replace(/\0+$/u, "");
+          return {
+            valid: false,
+            reason: `truncated PE section ${name || `#${i}`} (expected at least ${sectionEnd} bytes, actual ${stat.size} bytes)`,
+          };
+        }
+      }
+    }
+    return { valid: true };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "EACCES" || code === "EBUSY" || code === "EPERM" || code === "ENOENT") {
+      return { valid: true };
+    }
+    return { valid: true };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
   const raw = Object.entries(env).find(([k]) => k.toUpperCase() === "PATHEXT")?.[1] ?? ".COM;.EXE;.BAT;.CMD";
   const out: string[] = [];
@@ -178,7 +331,11 @@ export interface ResolvedWindowsSpawn {
  * 1. Resolves bare commands or extensionless shims preferring `PATHEXT` (never `#!` shell shims).
  * 2. When targeting an npm/pnpm/yarn/npx `.cmd`/`.bat` shim with a JS entrypoint, spawns `node <entry.js> ...args`
  *    directly without `cmd.exe` (clean argv, clean `child.kill()`, zero shell metacharacter injection).
- * 3. For non-JS `.cmd`/`.bat` batch scripts, delegates to `cmd.exe /d /s /c` with `windowsVerbatimArguments`.
+ * 3. When targeting a pass-through `.cmd`/`.bat` shim pointing to a native `.exe`/`.com` binary
+ *    (e.g. `@anthropic-ai/claude-code`'s `claude.cmd` -> `bin\claude.exe`), spawns the `.exe` directly
+ *    without `cmd.exe` — preventing Windows ShellExecute modal error dialogs ("This app can't run on your PC")
+ *    if the underlying binary is truncated or corrupted, and surfacing `ENOEXEC` cleanly.
+ * 4. For other `.cmd`/`.bat` batch scripts, delegates to `cmd.exe /d /s /c` with `windowsVerbatimArguments`.
  */
 export function resolveWindowsSpawnCommand(
   command: string,
@@ -207,6 +364,13 @@ export function resolveWindowsSpawnCommand(
       return {
         command: resolveWindowsNodeBinary(env, options?.nodeExecPath),
         args: [jsEntry, ...args],
+      };
+    }
+    const exeEntry = resolveWindowsCmdShimToExe(target);
+    if (exeEntry) {
+      return {
+        command: exeEntry,
+        args: [...args],
       };
     }
     const comspec = Object.entries(env).find(([k]) => k.toUpperCase() === "COMSPEC")?.[1] ?? "cmd.exe";

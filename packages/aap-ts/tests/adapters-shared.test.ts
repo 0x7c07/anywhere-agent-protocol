@@ -10,12 +10,14 @@ import {
   StdioJsonRpcConnection,
   classifyAcpLikeDomainError,
   formatSlashCommandLine,
+  inspectWindowsPeExecutable,
   isWindowsPosixShim,
   killChildProcessTree,
   mapAcpLikeErrorToAapError,
   mapElicitationFields,
   mapElicitationInputToContent,
   normalizeCommandName,
+  resolveWindowsCmdShimToExe,
   resolveWindowsCmdShimToJs,
   resolveWindowsSpawnCommand,
   sanitizeChildEnv,
@@ -277,6 +279,200 @@ describe("@anywhere-labs/aap/adapters shared primitives", () => {
       );
       assert.deepEqual(calls, [{ command: "taskkill", args: ["/PID", "4242", "/T", "/F"] }]);
       assert.equal(directKills, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves pass-through Windows .cmd shims pointing to native .exe binaries directly without cmd.exe", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aap-win-exe-shim-"));
+    try {
+      const claudeExe = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+      mkdirSync(path.dirname(claudeExe), { recursive: true });
+      writeFileSync(claudeExe, "MZ-dummy");
+
+      // 1. Exact npm cmd-shim template for @anthropic-ai/claude-code@2.1.346 (9 lines).
+      const claudeCmd = path.join(dir, "claude.cmd");
+      writeFileSync(
+        claudeCmd,
+        [
+          "@ECHO off",
+          "GOTO start",
+          ":find_dp0",
+          "SET dp0=%~dp0",
+          "EXIT /b",
+          ":start",
+          "SETLOCAL",
+          "CALL :find_dp0",
+          '"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*',
+          "",
+        ].join("\r\n"),
+      );
+      const claudePosix = path.join(dir, "claude");
+      writeFileSync(claudePosix, '#!/bin/sh\nexec "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe" "$@"\n');
+
+      assert.equal(resolveWindowsCmdShimToJs(claudeCmd), undefined);
+      assert.equal(resolveWindowsCmdShimToExe(claudeCmd), claudeExe);
+      assert.deepEqual(
+        resolveWindowsSpawnCommand(claudeCmd, ["--version"], { platform: "win32" }),
+        { command: claudeExe, args: ["--version"] },
+      );
+      assert.deepEqual(
+        resolveWindowsSpawnCommand(claudePosix, ["--version"], {
+          platform: "win32",
+          env: { PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        }),
+        { command: claudeExe, args: ["--version"] },
+      );
+      assert.deepEqual(
+        resolveWindowsSpawnCommand("claude", ["--version"], {
+          platform: "win32",
+          env: { PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        }),
+        { command: claudeExe, args: ["--version"] },
+      );
+
+      // 2. Modern pnpm/npm cmd-shim using `endLocal & goto #_undefined_# ...`
+      const pnpmCmd = path.join(dir, "claude-pnpm.cmd");
+      writeFileSync(
+        pnpmCmd,
+        [
+          "@ECHO off",
+          "GOTO start",
+          ":find_dp0",
+          "SET dp0=%~dp0",
+          "EXIT /b",
+          ":start",
+          "SETLOCAL",
+          "CALL :find_dp0",
+          'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*',
+        ].join("\r\n"),
+      );
+      assert.equal(resolveWindowsCmdShimToExe(pnpmCmd), claudeExe);
+
+      // 3. Direct `%~dp0` wrapper with exit /b %errorlevel% and unquoted variant.
+      const scoopCmd = path.join(dir, "claude-scoop.cmd");
+      writeFileSync(
+        scoopCmd,
+        '\uFEFF@echo off\r\n"%~dp0node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\nexit /b %errorlevel%\r\n',
+      );
+      assert.equal(resolveWindowsCmdShimToExe(scoopCmd), claudeExe);
+
+      const unquotedCmd = path.join(dir, "claude-unquoted.cmd");
+      writeFileSync(unquotedCmd, "@%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe %*\r\n");
+      assert.equal(resolveWindowsCmdShimToExe(unquotedCmd), claudeExe);
+
+      // 4. Safety guardrails: NEVER unwrap JS shims (even with sibling node.exe), custom env wrappers,
+      //    fixed-arg wrappers, redirections, or multi-command scripts.
+      writeFileSync(path.join(dir, "node.exe"), "MZ-node");
+      const brokenJsShim = path.join(dir, "broken-js.cmd");
+      writeFileSync(
+        brokenJsShim,
+        [
+          "@ECHO off",
+          'IF EXIST "%dp0%\\node.exe" (',
+          '  SET "_prog=%dp0%\\node.exe"',
+          ") ELSE (",
+          '  SET "_prog=node"',
+          ")",
+          '"%_prog%" "%dp0%\\node_modules\\missing\\cli.js" %*',
+        ].join("\r\n"),
+      );
+      assert.equal(resolveWindowsCmdShimToExe(brokenJsShim), undefined);
+
+      const envWrapper = path.join(dir, "with-env.cmd");
+      writeFileSync(
+        envWrapper,
+        '@echo off\r\nSET CUSTOM_FLAG=1\r\n"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n',
+      );
+      assert.equal(resolveWindowsCmdShimToExe(envWrapper), undefined);
+      assert.equal(
+        resolveWindowsSpawnCommand(envWrapper, ["--version"], {
+          platform: "win32",
+          env: { COMSPEC: "C:\\Windows\\System32\\cmd.exe" },
+        }).command,
+        "C:\\Windows\\System32\\cmd.exe",
+      );
+
+      const extraArgWrapper = path.join(dir, "with-arg.cmd");
+      writeFileSync(
+        extraArgWrapper,
+        '@echo off\r\n"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" --fixed %*\r\n',
+      );
+      assert.equal(resolveWindowsCmdShimToExe(extraArgWrapper), undefined);
+
+      const redirectWrapper = path.join(dir, "with-redir.cmd");
+      writeFileSync(
+        redirectWrapper,
+        '@echo off\r\n"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %* > out.log\r\n',
+      );
+      assert.equal(resolveWindowsCmdShimToExe(redirectWrapper), undefined);
+
+      const multiCmdWrapper = path.join(dir, "multi.cmd");
+      writeFileSync(
+        multiCmdWrapper,
+        '@echo off\r\necho starting\r\n"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n',
+      );
+      assert.equal(resolveWindowsCmdShimToExe(multiCmdWrapper), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("inspectWindowsPeExecutable validates healthy PE images and flags truncated or non-PE binaries", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aap-pe-check-"));
+    try {
+      const buildPe = (declaredBunEnd: number, actualSize: number): Buffer => {
+        const buf = Buffer.alloc(actualSize);
+        // DOS header: "MZ" + e_lfanew = 0x80
+        buf[0] = 0x4d;
+        buf[1] = 0x5a;
+        const peOff = 0x80;
+        buf.writeUInt32LE(peOff, 0x3c);
+        // PE signature "PE\0\0"
+        buf[peOff] = 0x50;
+        buf[peOff + 1] = 0x45;
+        buf[peOff + 2] = 0x00;
+        buf[peOff + 3] = 0x00;
+        // NumberOfSections = 2, SizeOfOptionalHeader = 0xF0 (PE32+)
+        buf.writeUInt16LE(2, peOff + 6);
+        buf.writeUInt16LE(0xf0, peOff + 20);
+        const secOff = peOff + 24 + 0xf0;
+        // Section 0: ".text" rawPtr=0x400, rawSize=0x200
+        buf.write(".text", secOff, "ascii");
+        buf.writeUInt32LE(0x200, secOff + 16);
+        buf.writeUInt32LE(0x400, secOff + 20);
+        // Section 1: ".bun" rawPtr=0x600, rawSize=(declaredBunEnd - 0x600)
+        buf.write(".bun", secOff + 40, "ascii");
+        buf.writeUInt32LE(declaredBunEnd - 0x600, secOff + 40 + 16);
+        buf.writeUInt32LE(0x600, secOff + 40 + 20);
+        return buf;
+      };
+
+      const validExe = path.join(dir, "valid.exe");
+      writeFileSync(validExe, buildPe(0x1000, 0x1200)); // overlay after last section is valid
+      assert.deepEqual(inspectWindowsPeExecutable(validExe), { valid: true });
+
+      const truncatedExe = path.join(dir, "truncated.exe");
+      writeFileSync(truncatedExe, buildPe(0x2000, 0x1000)); // truncated mid-.bun section
+      const truncRes = inspectWindowsPeExecutable(truncatedExe);
+      assert.equal(truncRes.valid, false);
+      if (!truncRes.valid) {
+        assert.match(truncRes.reason, /truncated PE section \.bun/i);
+      }
+
+      const emptyExe = path.join(dir, "empty.exe");
+      writeFileSync(emptyExe, "");
+      const emptyRes = inspectWindowsPeExecutable(emptyExe);
+      assert.equal(emptyRes.valid, false);
+
+      const htmlExe = path.join(dir, "error-page.exe");
+      writeFileSync(htmlExe, "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>".repeat(4));
+      const htmlRes = inspectWindowsPeExecutable(htmlExe);
+      assert.equal(htmlRes.valid, false);
+      if (!htmlRes.valid) {
+        assert.match(htmlRes.reason, /missing Windows MZ/i);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

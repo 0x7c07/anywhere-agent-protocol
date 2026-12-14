@@ -49,6 +49,7 @@ import {
   mapElicitationFields,
   mapElicitationInputToContent,
   normalizeCommandName,
+  resolveWindowsCmdShimToExe,
   resolveWindowsCmdShimToJs,
   sanitizeChildEnv,
   type ElicitationRequestedSchema,
@@ -140,8 +141,8 @@ function isRegularFileSync(filePath: string): boolean {
  * On Windows, the SDK spawns any path not ending in `.js`/`.mjs`/`.ts`/`.tsx`/`.jsx` directly as a
  * native binary without a shell, which fails on npm `.cmd`/`.bat` shims, `.ps1` scripts, and
  * extensionless `#!/bin/sh` shims (e.g. `C:\nvm4w\nodejs\claude`).
- * - Resolves `.cmd`/`.bat` npm shims to their underlying `cli.js` when present;
- * - Resolves extensionless `#!/bin/sh` shims via sibling `.exe` or `.cmd` -> `cli.js`;
+ * - Resolves `.cmd`/`.bat` npm shims to their underlying `cli.js` or native `.exe` when present;
+ * - Resolves extensionless `#!/bin/sh` shims via sibling `.exe` or `.cmd` -> `cli.js`/`.exe`;
  * - Returns `undefined` when unlaunchable so the SDK falls back cleanly to its bundled `claude.exe`.
  */
 export function resolveClaudeCodeExecutable(
@@ -159,10 +160,12 @@ export function resolveClaudeCodeExecutable(
 
   if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
     const jsEntry = resolveWindowsCmdShimToJs(executable);
-    return jsEntry && isClaudeSdkScriptPath(jsEntry) ? jsEntry : undefined;
+    if (jsEntry && isClaudeSdkScriptPath(jsEntry)) return jsEntry;
+    const exeEntry = resolveWindowsCmdShimToExe(executable);
+    return exeEntry ?? undefined;
   }
 
-  // Extensionless path (e.g. `C:\nvm4w\nodejs\claude` from npm/nvm4w): check sibling `.exe`, then `.cmd`/`.bat` -> `cli.js`.
+  // Extensionless path (e.g. `C:\nvm4w\nodejs\claude` from npm/nvm4w): check sibling `.exe`, then `.cmd`/`.bat` -> `cli.js` or `.exe`.
   for (const exeExt of [".exe", ".com"]) {
     const siblingExe = `${executable}${exeExt}`;
     if (isRegularFileSync(siblingExe)) return siblingExe;
@@ -172,6 +175,8 @@ export function resolveClaudeCodeExecutable(
     if (isRegularFileSync(siblingCmd)) {
       const jsEntry = resolveWindowsCmdShimToJs(siblingCmd);
       if (jsEntry && isClaudeSdkScriptPath(jsEntry)) return jsEntry;
+      const exeEntry = resolveWindowsCmdShimToExe(siblingCmd);
+      if (exeEntry) return exeEntry;
     }
   }
   if (isRegularFileSync(executable) && isWindowsPosixShim(executable)) {
