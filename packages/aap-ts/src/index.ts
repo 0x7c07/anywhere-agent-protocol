@@ -2,6 +2,7 @@ export * from "./schema.js";
 export * from "./errors.js";
 export * from "./protocol.js";
 export * from "./reducer.js";
+export * from "./coalescing.js";
 export * from "./engine.js";
 export * from "./transports/frames.js";
 export * from "./transports/stdio.js";

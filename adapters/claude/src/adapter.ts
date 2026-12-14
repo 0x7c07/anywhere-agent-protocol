@@ -1467,6 +1467,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected closeLive(st: SessionState): void {
+    this.flush(st);
     this.cancelEndTurnTimer(st);
     st.earlyFinishedTurns.clear();
     st.earlyFinishedUuids.clear();
@@ -1890,6 +1891,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         if (kind === "plan") this.setPlanStatus(st, "ready");
         settle({ behavior: "deny", message: "Request cancelled", toolUseID: opts.toolUseID });
       };
+      this.flush(st);
       this.cancelEndTurnTimer(st);
       this.pending.set(id, { sessionId: st.id, kind, input, suggestions, resolve: settle });
       if (opts.signal.aborted) return onAbort();
@@ -2014,6 +2016,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         }
         settle({ action: "cancel" });
       };
+      this.flush(st);
       opts.signal.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, {
         sessionId: st.id,
@@ -2240,6 +2243,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected scheduleFlush(st: SessionState): void {
     if (st.flushTimer) return;
     st.flushTimer = setTimeout(() => this.flush(st), 40);
+    st.flushTimer.unref?.();
   }
 
   protected flush(st: SessionState): void {

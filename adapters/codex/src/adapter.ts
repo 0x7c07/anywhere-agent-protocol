@@ -339,6 +339,9 @@ export class CodexAdapter implements AapHandler {
   }
 
   async close(): Promise<void> {
+    this.flush();
+    this.texts.clear();
+    this.toolOutputs.clear();
     this.closed = true;
     this.rpc.close();
   }
@@ -546,6 +549,7 @@ export class CodexAdapter implements AapHandler {
           }
         }
       }
+      this.flush();
       this.pending.set(id, { sessionId: st.id, requestId, method, params: p, resolve });
       this.engine.putInteraction(st.id, interaction);
     });
@@ -631,6 +635,7 @@ export class CodexAdapter implements AapHandler {
   // ── Notification mapping ──────────────────────────────────────────────────────────────────────
 
   protected readonly texts = new Map<string, { sessionId: ID; turnId: ID; seq: number; type: "message" | "thinking"; text: string; dirty: boolean }>();
+  protected readonly toolOutputs = new Map<string, { sessionId: ID; turnId: ID; output: string; dirty: boolean }>();
   protected flushTimer: NodeJS.Timeout | null = null;
 
   protected stateByThread(threadId: unknown): SessionState | undefined {
@@ -640,6 +645,7 @@ export class CodexAdapter implements AapHandler {
   protected scheduleFlush(): void {
     if (this.flushTimer) return;
     this.flushTimer = setTimeout(() => this.flush(), 40);
+    this.flushTimer.unref?.();
   }
 
   protected flush(): void {
@@ -649,13 +655,29 @@ export class CodexAdapter implements AapHandler {
       if (!acc.dirty) continue;
       acc.dirty = false;
       if (!this.engine.hasSession(acc.sessionId)) continue;
-      this.engine.upsertItem(
-        acc.sessionId,
-        acc.turnId,
-        acc.type === "message"
-          ? { id: itemId, seq: acc.seq, type: "message", parts: [{ type: "text", text: acc.text }] }
-          : { id: itemId, seq: acc.seq, type: "thinking", text: acc.text },
-      );
+      try {
+        this.engine.upsertItem(
+          acc.sessionId,
+          acc.turnId,
+          acc.type === "message"
+            ? { id: itemId, seq: acc.seq, type: "message", parts: [{ type: "text", text: acc.text }] }
+            : { id: itemId, seq: acc.seq, type: "thinking", text: acc.text },
+        );
+      } catch {
+        // Turn may have been reset before flush.
+      }
+    }
+    for (const [itemId, acc] of this.toolOutputs) {
+      if (!acc.dirty) continue;
+      acc.dirty = false;
+      if (!this.engine.hasSession(acc.sessionId)) continue;
+      const item = this.engine.getItem(acc.sessionId, acc.turnId, itemId);
+      if (!item || item.type !== "tool") continue;
+      try {
+        this.engine.upsertItem(acc.sessionId, acc.turnId, { ...item, output: acc.output });
+      } catch {
+        // Turn may have been reset before flush.
+      }
     }
   }
 
@@ -806,10 +828,21 @@ export class CodexAdapter implements AapHandler {
   protected onOutputDelta(st: SessionState, itemId: string, delta: string): void {
     const turnId = st.turn?.id;
     if (!turnId || !delta) return;
-    const item = this.engine.getTurn(st.id, turnId)?.items.find((it) => it.id === itemId);
-    if (!item || item.type !== "tool") return;
-    const prev = typeof item.output === "string" ? item.output : "";
-    this.engine.upsertItem(st.id, turnId, { ...item, output: (prev + delta).slice(-20000) });
+    let acc = this.toolOutputs.get(itemId);
+    if (!acc || acc.sessionId !== st.id || acc.turnId !== turnId) {
+      const item = this.engine.getItem(st.id, turnId, itemId);
+      if (!item || item.type !== "tool") return;
+      acc = {
+        sessionId: st.id,
+        turnId,
+        output: typeof item.output === "string" ? item.output : "",
+        dirty: false,
+      };
+      this.toolOutputs.set(itemId, acc);
+    }
+    acc.output = (acc.output + delta).slice(-20000);
+    acc.dirty = true;
+    this.scheduleFlush();
   }
 
   protected onTokenUsage(st: SessionState, usage: any): void {
@@ -900,6 +933,7 @@ export class CodexAdapter implements AapHandler {
       this.finishTurn(st, "completed");
     }
     for (const [id, acc] of this.texts) if (acc.sessionId === st.id) this.texts.delete(id);
+    for (const [id, acc] of this.toolOutputs) if (acc.sessionId === st.id) this.toolOutputs.delete(id);
   }
 
   protected onItem(st: SessionState, turnId: string, item: any, done: boolean): void {
@@ -908,7 +942,7 @@ export class CodexAdapter implements AapHandler {
     const id = item.id as string;
     const upsert = (it: TimelineItem): void =>
       void this.engine.upsertItem(st.id, turn, it, this.replay ? { silent: true } : undefined);
-    const existing = this.engine.getTurn(st.id, turn)?.items.find((it) => it.id === id);
+    const existing = this.engine.getItem(st.id, turn, id);
     const seq = existing?.seq ?? this.texts.get(id)?.seq ?? this.engine.allocateItemSeq(st.id, turn);
     switch (item.type) {
       case "userMessage": {
@@ -936,7 +970,14 @@ export class CodexAdapter implements AapHandler {
       case "plan":
         if (done && typeof item.text === "string") upsert({ id, seq, type: "message", parts: [{ type: "text", text: item.text }] });
         return;
-      case "commandExecution":
+      case "commandExecution": {
+        const pendingOutput = this.toolOutputs.get(id);
+        if (done) this.toolOutputs.delete(id);
+        const liveOutput = pendingOutput && pendingOutput.sessionId === st.id && pendingOutput.turnId === turn
+          ? pendingOutput.output
+          : existing && existing.type === "tool" && existing.output !== undefined
+            ? existing.output
+            : undefined;
         upsert({
           id,
           seq,
@@ -945,9 +986,14 @@ export class CodexAdapter implements AapHandler {
           kind: "execute",
           status: done ? (item.status === "completed" && (item.exitCode ?? 0) === 0 ? "completed" : "failed") : "in_progress",
           input: { command: item.command, cwd: item.cwd },
-          ...(done ? { output: { output: item.aggregatedOutput ?? "", exit_code: item.exitCode ?? null } } : existing && existing.type === "tool" && existing.output !== undefined ? { output: existing.output } : {}),
+          ...(done
+            ? { output: { output: item.aggregatedOutput ?? "", exit_code: item.exitCode ?? null } }
+            : liveOutput !== undefined
+              ? { output: liveOutput }
+              : {}),
         });
         return;
+      }
       case "fileChange": {
         const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
         upsert({
@@ -1735,6 +1781,7 @@ export class CodexAdapter implements AapHandler {
   ): Promise<Snapshot> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    this.flush();
     return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -1747,6 +1794,7 @@ export class CodexAdapter implements AapHandler {
   ): Promise<TimelineSlice> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    this.flush();
     return this.engine.getTimeline({
       session_id: st.id,
       ...(params.slot_id !== undefined ? { slot_id: params.slot_id } : {}),
@@ -2446,6 +2494,9 @@ export class CodexAdapter implements AapHandler {
   protected finishTurn(st: SessionState, status: "completed" | "interrupted" | "error", error?: { code: string; message: string; retryable: boolean }): void {
     const active = st.turn;
     if (!active) return;
+    this.flush();
+    for (const [id, acc] of this.texts) if (acc.sessionId === st.id) this.texts.delete(id);
+    for (const [id, acc] of this.toolOutputs) if (acc.sessionId === st.id) this.toolOutputs.delete(id);
     st.turn = null;
     st.compacting = false;
     const tokensBefore = st.pendingCompactTokensBefore;

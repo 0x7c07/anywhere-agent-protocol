@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
 
+import {
+  CoalescingWatchQueue,
+  DEFAULT_WATCH_MAX_BUFFERED_BYTES,
+  DEFAULT_WATCH_MAX_BUFFERED_FRAMES,
+} from "./coalescing.js";
 import { AapError } from "./errors.js";
 import { sortItems, sortTurns } from "./reducer.js";
 import {
@@ -67,67 +72,11 @@ export function projectSessionForWatch(session: Session, includeCommands = true)
   return cloned;
 }
 
-class PushQueue<T> implements AsyncIterable<T> {
-  private readonly buffer: T[] = [];
-  private waiter: ((res: IteratorResult<T>) => void) | null = null;
-  private closed = false;
-  private removeAbortListener?: () => void;
-
-  constructor(private readonly onClose: () => void) {}
-
-  observeAbort(signal?: AbortSignal): void {
-    if (!signal) return;
-    if (signal.aborted) {
-      this.close();
-      return;
-    }
-    const onAbort = () => this.close();
-    signal.addEventListener("abort", onAbort, { once: true });
-    this.removeAbortListener = () => signal.removeEventListener("abort", onAbort);
-  }
-
-  push(value: T): void {
-    if (this.closed) return;
-    if (this.waiter) {
-      const resolve = this.waiter;
-      this.waiter = null;
-      resolve({ value, done: false });
-    } else {
-      this.buffer.push(value);
-    }
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.waiter) {
-      const resolve = this.waiter;
-      this.waiter = null;
-      resolve({ value: undefined as unknown as T, done: true });
-    }
-    this.removeAbortListener?.();
-    this.onClose();
-  }
-
-  [Symbol.asyncIterator](): AsyncIterator<T> {
-    return {
-      next: (): Promise<IteratorResult<T>> => {
-        if (this.buffer.length > 0) {
-          return Promise.resolve({ value: this.buffer.shift()!, done: false });
-        }
-        if (this.closed) {
-          return Promise.resolve({ value: undefined as unknown as T, done: true });
-        }
-        return new Promise<IteratorResult<T>>((resolve) => {
-          this.waiter = resolve;
-        });
-      },
-      return: (): Promise<IteratorResult<T>> => {
-        this.close();
-        return Promise.resolve({ value: undefined as unknown as T, done: true });
-      },
-    };
-  }
+export interface AapSessionEngineOptions {
+  /** Max distinct coalesced events buffered per slow watch subscriber before degrading to a fresh snapshot. Default `512`. */
+  maxWatchBufferedFrames?: number;
+  /** Max approximate buffered payload bytes per slow watch subscriber before degrading to a fresh snapshot. Default `8 MiB`. */
+  maxWatchBufferedBytes?: number;
 }
 
 interface TimelineSlotRecord {
@@ -178,16 +127,16 @@ interface SessionRecord {
   clientMsgCache: Map<string, SendResult>;
   pendingSends: Map<string, Promise<SendResult>>;
   watchers: Set<{
-    queue: PushQueue<WatchEvent>;
+    queue: CoalescingWatchQueue<WatchEvent>;
     maxTurns: number;
     includeCommands: boolean;
     slotKinds: Set<SlotKind> | null;
   }>;
   slotsWatchers: Set<{
-    queue: PushQueue<SlotsWatchEvent>;
+    queue: CoalescingWatchQueue<SlotsWatchEvent>;
     kinds: Set<SlotKind> | null;
   }>;
-  slotWatchers: Map<ID, Set<{ queue: PushQueue<SlotWatchEvent>; maxTurns: number }>>;
+  slotWatchers: Map<ID, Set<{ queue: CoalescingWatchQueue<SlotWatchEvent>; maxTurns: number }>>;
 }
 
 function sliceTurnsTail(turns: Map<ID, Turn>, maxTurns: number): { turns: Turn[]; has_more: boolean } {
@@ -230,21 +179,29 @@ function sliceTimelineBefore(
  * non-blocking send dedup, Slot interaction bubbling, first-responder interaction closure, and max_turns bounds).
  */
 export class AapSessionEngine {
+  private readonly maxWatchBufferedFrames: number;
+  private readonly maxWatchBufferedBytes: number;
   private readonly agents = new Map<string, AgentDescriptor>();
-  private readonly agentWatchers = new Set<PushQueue<AgentsWatchEvent>>();
+  private readonly agentWatchers = new Set<CoalescingWatchQueue<AgentsWatchEvent>>();
   private readonly sessions = new Map<ID, SessionRecord>();
   private readonly sessionsWatchers = new Set<{
-    queue: PushQueue<SessionsWatchEvent>;
+    queue: CoalescingWatchQueue<SessionsWatchEvent>;
     agent?: string;
     cwd?: string;
     summaryOnly: boolean;
   }>();
+
+  constructor(options: AapSessionEngineOptions = {}) {
+    this.maxWatchBufferedFrames = Math.max(1, options.maxWatchBufferedFrames ?? DEFAULT_WATCH_MAX_BUFFERED_FRAMES);
+    this.maxWatchBufferedBytes = Math.max(1, options.maxWatchBufferedBytes ?? DEFAULT_WATCH_MAX_BUFFERED_BYTES);
+  }
 
   // ── Agents ─────────────────────────────────────────────────────────────────────────────────────
 
   upsertAgent(agent: AgentDescriptor): void {
     this.agents.set(agent.id, structuredClone(agent));
     for (const watcher of this.agentWatchers) {
+      if (watcher.isResyncPending) continue;
       watcher.push({ type: "agent_upsert", agent: structuredClone(agent) });
     }
   }
@@ -252,6 +209,7 @@ export class AapSessionEngine {
   removeAgent(agentId: string): void {
     if (!this.agents.delete(agentId)) return;
     for (const watcher of this.agentWatchers) {
+      if (watcher.isResyncPending) continue;
       watcher.push({ type: "agent_deleted", agent_id: agentId });
     }
   }
@@ -261,8 +219,13 @@ export class AapSessionEngine {
   }
 
   watchAgents(signal?: AbortSignal): AsyncIterable<AgentsWatchEvent> {
-    const queue = new PushQueue<AgentsWatchEvent>(() => {
-      this.agentWatchers.delete(queue);
+    const queue = new CoalescingWatchQueue<AgentsWatchEvent>({
+      maxBufferedFrames: this.maxWatchBufferedFrames,
+      maxBufferedBytes: this.maxWatchBufferedBytes,
+      buildSnapshot: () => ({ type: "agents_snapshot", agents: this.getAgents() }),
+      onClose: () => {
+        this.agentWatchers.delete(queue);
+      },
     });
     this.agentWatchers.add(queue);
     queue.observeAbort(signal);
@@ -340,12 +303,14 @@ export class AapSessionEngine {
 
   private broadcastSessionHeader(rec: SessionRecord): void {
     for (const w of rec.watchers) {
+      if (w.queue.isResyncPending) continue;
       w.queue.push({
         type: "session_upsert",
         session: projectSessionForWatch(rec.session, w.includeCommands),
       });
     }
     for (const sw of this.sessionsWatchers) {
+      if (sw.queue.isResyncPending) continue;
       if (this.matchesSessionFilter(rec.session, sw)) {
         sw.queue.push({
           type: "session_upsert",
@@ -372,8 +337,13 @@ export class AapSessionEngine {
     signal?: AbortSignal,
   ): AsyncIterable<SessionsWatchEvent> {
     const entry = {
-      queue: new PushQueue<SessionsWatchEvent>(() => {
-        this.sessionsWatchers.delete(entry);
+      queue: new CoalescingWatchQueue<SessionsWatchEvent>({
+        maxBufferedFrames: this.maxWatchBufferedFrames,
+        maxBufferedBytes: this.maxWatchBufferedBytes,
+        buildSnapshot: () => ({ type: "sessions_snapshot", sessions: this.listSessions(filter) }),
+        onClose: () => {
+          this.sessionsWatchers.delete(entry);
+        },
       }),
       agent: filter.agent,
       cwd: filter.cwd,
@@ -411,6 +381,7 @@ export class AapSessionEngine {
     const rec = this.requireRecord(sessionId);
     rec.load = structuredClone(load);
     for (const w of rec.watchers) {
+      if (w.queue.isResyncPending) continue;
       w.queue.push({ type: "load_upsert", load: structuredClone(load) });
     }
   }
@@ -429,6 +400,7 @@ export class AapSessionEngine {
       for (const sw of set) sw.queue.close();
     }
     for (const sw of this.sessionsWatchers) {
+      if (sw.queue.isResyncPending) continue;
       sw.queue.push({ type: "session_deleted", session_id: sessionId });
     }
   }
@@ -459,8 +431,14 @@ export class AapSessionEngine {
     const kindSet = kinds ? new Set(kinds) : null;
     const watcher = {
       kinds: kindSet,
-      queue: new PushQueue<SlotsWatchEvent>(() => {
-        rec.slotsWatchers.delete(watcher);
+      queue: new CoalescingWatchQueue<SlotsWatchEvent>({
+        maxBufferedFrames: this.maxWatchBufferedFrames,
+        maxBufferedBytes: this.maxWatchBufferedBytes,
+        buildSnapshot: () =>
+          this.sessions.has(sessionId) ? { type: "slots_snapshot", slots: this.getSlots(sessionId, kinds) } : null,
+        onClose: () => {
+          rec.slotsWatchers.delete(watcher);
+        },
       }),
     };
     rec.slotsWatchers.add(watcher);
@@ -544,8 +522,17 @@ export class AapSessionEngine {
       maxTurns,
       includeCommands,
       slotKinds,
-      queue: new PushQueue<WatchEvent>(() => {
-        rec.watchers.delete(watcher);
+      queue: new CoalescingWatchQueue<WatchEvent>({
+        maxBufferedFrames: this.maxWatchBufferedFrames,
+        maxBufferedBytes: this.maxWatchBufferedBytes,
+        isTerminalEvent: (ev) => ev.type === "session_deleted",
+        buildSnapshot: () =>
+          this.sessions.has(sessionId)
+            ? { type: "snapshot", snapshot: this.getSnapshot(sessionId, maxTurns, options) }
+            : null,
+        onClose: () => {
+          rec.watchers.delete(watcher);
+        },
       }),
     };
     rec.watchers.add(watcher);
@@ -577,6 +564,7 @@ export class AapSessionEngine {
     this.recomputeDerivedSessionFields(rec);
     this.broadcastSessionHeader(rec);
     for (const w of rec.watchers) {
+      if (w.queue.isResyncPending) continue;
       w.queue.push({
         type: "snapshot",
         snapshot: this.getSnapshot(sessionId, w.maxTurns, {
@@ -593,6 +581,7 @@ export class AapSessionEngine {
     const rec = this.requireRecord(sessionId);
     if (rec.watchers.size === 0) return;
     for (const w of rec.watchers) {
+      if (w.queue.isResyncPending) continue;
       w.queue.push({
         type: "snapshot",
         snapshot: this.getSnapshot(sessionId, w.maxTurns, {
@@ -719,6 +708,7 @@ export class AapSessionEngine {
         const watchers = rec.slotWatchers.get(slotId);
         if (watchers) {
           for (const sw of watchers) {
+            if (sw.queue.isResyncPending) continue;
             sw.queue.push({ type: "turn_upsert", epoch: slotRec.epoch, turn: structuredClone(normalized) });
           }
         }
@@ -748,6 +738,7 @@ export class AapSessionEngine {
 
     if (!options?.silent) {
       for (const w of rec.watchers) {
+        if (w.queue.isResyncPending) continue;
         w.queue.push({ type: "turn_upsert", epoch: rec.epoch, turn: structuredClone(normalized) });
       }
     }
@@ -786,6 +777,7 @@ export class AapSessionEngine {
         const watchers = rec.slotWatchers.get(slotId);
         if (watchers) {
           for (const sw of watchers) {
+            if (sw.queue.isResyncPending) continue;
             sw.queue.push({
               type: "item_upsert",
               epoch: slotRec.epoch,
@@ -819,6 +811,7 @@ export class AapSessionEngine {
 
     if (!options?.silent) {
       for (const w of rec.watchers) {
+        if (w.queue.isResyncPending) continue;
         w.queue.push({
           type: "item_upsert",
           epoch: rec.epoch,
@@ -866,6 +859,7 @@ export class AapSessionEngine {
     const rec = this.requireRecord(sessionId);
     rec.queued = structuredClone(queued);
     for (const w of rec.watchers) {
+      if (w.queue.isResyncPending) continue;
       w.queue.push({ type: "queued_upsert", queued: structuredClone(rec.queued) });
     }
   }
@@ -927,8 +921,10 @@ export class AapSessionEngine {
   }
 
   private broadcastInteractions(rec: SessionRecord): void {
+    if (rec.watchers.size === 0) return;
     const list = [...rec.interactions.values()].map((i) => structuredClone(i));
     for (const w of rec.watchers) {
+      if (w.queue.isResyncPending) continue;
       w.queue.push({ type: "interactions_upsert", interactions: structuredClone(list) });
     }
   }
@@ -1068,10 +1064,12 @@ export class AapSessionEngine {
     }
     for (const w of rec.watchers) {
       if (w.slotKinds && !w.slotKinds.has(existing.kind)) continue;
+      if (w.queue.isResyncPending) continue;
       w.queue.push({ type: "slot_deleted", slot_id: slotId });
     }
     for (const sw of rec.slotsWatchers) {
       if (sw.kinds && !sw.kinds.has(existing.kind)) continue;
+      if (sw.queue.isResyncPending) continue;
       sw.queue.push({ type: "slot_deleted", slot_id: slotId });
     }
     const swSet = rec.slotWatchers.get(slotId);
@@ -1103,8 +1101,17 @@ export class AapSessionEngine {
     }
     const watcher = {
       maxTurns,
-      queue: new PushQueue<SlotWatchEvent>(() => {
-        set?.delete(watcher);
+      queue: new CoalescingWatchQueue<SlotWatchEvent>({
+        maxBufferedFrames: this.maxWatchBufferedFrames,
+        maxBufferedBytes: this.maxWatchBufferedBytes,
+        isTerminalEvent: (ev) => ev.type === "slot_deleted",
+        buildSnapshot: () => {
+          const curSlot = this.sessions.get(sessionId)?.slots.get(slotId);
+          return curSlot ? { type: "slot_snapshot", snapshot: this.buildSlotSnapshot(curSlot, maxTurns) } : null;
+        },
+        onClose: () => {
+          set?.delete(watcher);
+        },
       }),
     };
     set.add(watcher);
@@ -1152,15 +1159,18 @@ export class AapSessionEngine {
   private broadcastSlotSummary(rec: SessionRecord, summary: SlotSummary): void {
     for (const w of rec.watchers) {
       if (w.slotKinds && !w.slotKinds.has(summary.kind)) continue;
+      if (w.queue.isResyncPending) continue;
       w.queue.push({ type: "slot_summary_upsert", slot: structuredClone(summary) });
     }
     for (const sw of rec.slotsWatchers) {
       if (sw.kinds && !sw.kinds.has(summary.kind)) continue;
+      if (sw.queue.isResyncPending) continue;
       sw.queue.push({ type: "slot_summary_upsert", slot: structuredClone(summary) });
     }
     const swSet = rec.slotWatchers.get(summary.id);
     if (swSet) {
       for (const sw of swSet) {
+        if (sw.queue.isResyncPending) continue;
         sw.queue.push({ type: "slot_summary_upsert", slot: structuredClone(summary) });
       }
     }
@@ -1171,6 +1181,7 @@ export class AapSessionEngine {
     const swSet = rec.slotWatchers.get(slotId);
     if (!slotRec || !swSet) return;
     for (const sw of swSet) {
+      if (sw.queue.isResyncPending) continue;
       sw.queue.push({ type: "slot_snapshot", snapshot: this.buildSlotSnapshot(slotRec, sw.maxTurns) });
     }
   }

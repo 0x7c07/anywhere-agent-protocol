@@ -87,17 +87,26 @@ interface ManagedTurnAccumulator {
   sawUnstableIds: boolean;
 }
 
+const STREAM_FLUSH_INTERVAL_MS = 40;
+
+interface PendingDeltaItem {
+  sessionId: ID;
+  turnId: ID;
+  slotId?: ID;
+  item: TimelineItem;
+}
+
 function pickUniqueTurnItemId(
-  turn: { items: ReadonlyArray<{ id: string }> },
+  hasId: (id: string) => boolean,
   preferredId: string | undefined,
   fallbackPrefix: string,
   seq: number,
 ): string {
-  if (preferredId && !turn.items.some((it) => it.id === preferredId)) {
+  if (preferredId && !hasId(preferredId)) {
     return preferredId;
   }
   const base = preferredId ? `${fallbackPrefix}_${preferredId}` : `${fallbackPrefix}_${seq}`;
-  if (!turn.items.some((it) => it.id === base)) {
+  if (!hasId(base)) {
     return base;
   }
   return `${base}_${seq}`;
@@ -354,6 +363,12 @@ export class AcpAgentAdapter implements AapHandler {
   private readonly hiddenProbeSessionIds = new Set<ID>();
   private catalogProbeInflight: Promise<void> | null = null;
   private readonly probeSettleMs: number;
+  private readonly pendingDeltas = new Map<string, PendingDeltaItem>();
+  private readonly dirtyTerminals = new Map<
+    string,
+    { sessionId: ID; terminalId: string; st: ManagedSessionState; term: ManagedTerminalState; fallbackSlotId?: ID }
+  >();
+  private flushTimer: NodeJS.Timeout | null = null;
 
   private constructor(
     private readonly rpc: AcpJsonRpcConnection,
@@ -804,6 +819,126 @@ export class AcpAgentAdapter implements AapHandler {
     }));
   }
 
+  // ── Streaming Delta Batching (Coalesce Per-Token & Terminal Chunks) ────────────────────────────
+
+  private deltaKey(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): string {
+    return `${sessionId}\u0000${slotId ?? ""}\u0000${turnId}\u0000${itemId}`;
+  }
+
+  private getTurnItem(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): TimelineItem | undefined {
+    const pending = this.pendingDeltas.get(this.deltaKey(sessionId, turnId, itemId, slotId));
+    if (pending) return pending.item;
+    return this.engine.getItem(sessionId, turnId, itemId, slotId);
+  }
+
+  private hasTurnItem(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): boolean {
+    if (this.pendingDeltas.has(this.deltaKey(sessionId, turnId, itemId, slotId))) return true;
+    return this.engine.hasItem(sessionId, turnId, itemId, slotId);
+  }
+
+  private hasPendingNonUserItems(sessionId: ID, turnId: ID, slotId?: ID): boolean {
+    for (const entry of this.pendingDeltas.values()) {
+      if (entry.sessionId === sessionId && entry.turnId === turnId && entry.slotId === slotId && entry.item.type !== "user") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => this.flushPendingDeltas(), STREAM_FLUSH_INTERVAL_MS);
+    this.flushTimer.unref?.();
+  }
+
+  private queueDeltaItem(sessionId: ID, turnId: ID, item: TimelineItem, slotId?: ID): void {
+    const key = this.deltaKey(sessionId, turnId, item.id, slotId);
+    this.pendingDeltas.set(key, { sessionId, turnId, slotId, item });
+    this.scheduleFlush();
+  }
+
+  private flushPendingDeltas(sessionId?: ID, slotId?: ID): void {
+    if (sessionId === undefined && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+
+    if (this.pendingDeltas.size > 0) {
+      for (const [key, entry] of [...this.pendingDeltas.entries()]) {
+        if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
+        if (slotId !== undefined && entry.slotId !== slotId) continue;
+        this.pendingDeltas.delete(key);
+        if (!this.engine.hasSession(entry.sessionId)) continue;
+        try {
+          this.engine.upsertItem(
+            entry.sessionId,
+            entry.turnId,
+            entry.item,
+            entry.slotId ? { slotId: entry.slotId } : undefined,
+          );
+        } catch {
+          // Turn or slot was reset/deleted before flush.
+        }
+      }
+    }
+
+    if (this.dirtyTerminals.size > 0) {
+      for (const [key, entry] of [...this.dirtyTerminals.entries()]) {
+        if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
+        const targetSlotId = entry.term.slotId ?? entry.fallbackSlotId;
+        if (slotId !== undefined && targetSlotId !== slotId) continue;
+        this.dirtyTerminals.delete(key);
+        if (!this.engine.hasSession(entry.sessionId)) continue;
+        const termOut = formatTerminalOutput(entry.term);
+        if (termOut === undefined) continue;
+        const targetToolId = entry.term.toolCallId ?? entry.terminalId;
+        const targetTurnId =
+          entry.term.turnId ??
+          (targetSlotId ? entry.st.subagentTurns.get(targetSlotId)?.turnId : entry.st.activeTurn?.turnId);
+        if (!targetTurnId) continue;
+        const existing = this.engine.getItem(entry.sessionId, targetTurnId, targetToolId, targetSlotId);
+        if (existing && existing.type === "tool") {
+          try {
+            this.engine.upsertItem(
+              entry.sessionId,
+              targetTurnId,
+              {
+                ...existing,
+                output: termOut,
+              },
+              targetSlotId ? { slotId: targetSlotId } : undefined,
+            );
+          } catch {
+            // Turn or slot was reset/deleted before flush.
+          }
+        }
+      }
+    }
+
+    if (this.pendingDeltas.size === 0 && this.dirtyTerminals.size === 0 && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private discardPendingDeltas(sessionId?: ID): void {
+    if (sessionId === undefined) {
+      this.pendingDeltas.clear();
+      this.dirtyTerminals.clear();
+    } else {
+      for (const [key, entry] of this.pendingDeltas.entries()) {
+        if (entry.sessionId === sessionId) this.pendingDeltas.delete(key);
+      }
+      for (const [key, entry] of this.dirtyTerminals.entries()) {
+        if (entry.sessionId === sessionId) this.dirtyTerminals.delete(key);
+      }
+    }
+    if (this.pendingDeltas.size === 0 && this.dirtyTerminals.size === 0 && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
   private async ensureHydrated(sessionId: ID, signal?: AbortSignal): Promise<ManagedSessionState> {
     const st = this.managedSessions.get(sessionId) ?? this.ensureManagedSession(sessionId, {});
     if (st.hydrated) return st;
@@ -828,6 +963,7 @@ export class AcpAgentAdapter implements AapHandler {
         st.hydratingUpdatedAt = preservedUpdatedAt;
         this.engine.setLoadState(sessionId, { state: "loading" });
         if (st.everHydratedOnce || this.engine.getSnapshot(sessionId).turns.length > 0) {
+          this.discardPendingDeltas(sessionId);
           this.engine.resetTimelineEpoch(sessionId, []);
           st.subagentTurns.clear();
           st.terminals.clear();
@@ -835,6 +971,7 @@ export class AcpAgentAdapter implements AapHandler {
         st.activeTurn = null;
         try {
           const { setup, resumed } = await this.driver.readSession(sessionId, st.cwd, abort.signal);
+          this.flushPendingDeltas(sessionId);
           // Finalize any open replay turn populated asynchronously by `session/update` notifications
           const replayTurn = st.activeTurn as ManagedTurnAccumulator | null;
           if (replayTurn) {
@@ -867,6 +1004,7 @@ export class AcpAgentAdapter implements AapHandler {
           const domainErr = classifyAcpDomainError(err);
           st.activeTurn = null;
           if (abort.signal.aborted || domainErr.code === "cancelled") {
+            this.discardPendingDeltas(sessionId);
             if (this.engine.getSnapshot(sessionId).turns.length > 0) {
               this.engine.resetTimelineEpoch(sessionId, []);
               st.subagentTurns.clear();
@@ -1129,18 +1267,22 @@ export class AcpAgentAdapter implements AapHandler {
       case "user_message": {
         if (!slotId && st.hydrating && st.activeTurn) {
           const currentTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
-          const hasNonUser = currentTurn?.items.some((it) => it.type !== "user");
+          const hasNonUser =
+            this.hasPendingNonUserItems(st.sessionId, st.activeTurn.turnId) ||
+            Boolean(currentTurn?.items.some((it) => it.type !== "user"));
           const distinctUserMsgId = Boolean(
             update.messageId &&
               st.activeTurn.activeUserItemId &&
               st.activeTurn.activeUserItemId !== update.messageId,
           );
           if (hasNonUser || distinctUserMsgId) {
-            if (currentTurn && currentTurn.status === "running") {
+            this.flushPendingDeltas(st.sessionId);
+            const flushedTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+            if (flushedTurn && flushedTurn.status === "running") {
               this.engine.upsertTurn(
                 st.sessionId,
                 {
-                  ...currentTurn,
+                  ...flushedTurn,
                   status: "completed",
                   ended_at: st.hydratingUpdatedAt ?? new Date().toISOString(),
                 },
@@ -1201,6 +1343,7 @@ export class AcpAgentAdapter implements AapHandler {
       }
 
       case "replay_complete": {
+        this.flushPendingDeltas(st.sessionId);
         if (!slotId && st.activeTurn) {
           const openTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
           if (openTurn && openTurn.status === "running") {
@@ -1234,15 +1377,17 @@ export class AcpAgentAdapter implements AapHandler {
             return;
           }
           if (st.activeTurn.pendingLiveUserEchoItemIds.length > 0) {
-            const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
             const targetEchoId = update.messageId
               ? st.activeTurn.pendingLiveUserEchoItemIds.shift()
               : st.activeTurn.pendingLiveUserEchoItemIds[0];
-            const userItem = targetEchoId ? turn?.items.find((it) => it.id === targetEchoId) : undefined;
+            const userItem = targetEchoId
+              ? this.getTurnItem(st.sessionId, st.activeTurn.turnId, targetEchoId)
+              : undefined;
             if (userItem && userItem.type === "user") {
               if (update.messageId) {
                 st.activeTurn.echoedUserAcpIds.add(update.messageId);
                 if (!userItem.stable_id) {
+                  this.pendingDeltas.delete(this.deltaKey(st.sessionId, st.activeTurn.turnId, userItem.id));
                   this.engine.upsertItem(st.sessionId, st.activeTurn.turnId, {
                     ...userItem,
                     stable_id: update.messageId,
@@ -1258,19 +1403,23 @@ export class AcpAgentAdapter implements AapHandler {
         // OR if a distinct user `messageId` arrives.
         if (!slotId && st.activeTurn) {
           const currentTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
-          const hasNonUser = currentTurn?.items.some((it) => it.type !== "user");
+          const hasNonUser =
+            this.hasPendingNonUserItems(st.sessionId, st.activeTurn.turnId) ||
+            Boolean(currentTurn?.items.some((it) => it.type !== "user"));
           const distinctUserMsgId = Boolean(
             update.messageId &&
               st.activeTurn.activeUserItemId &&
               st.activeTurn.activeUserItemId !== update.messageId,
           );
           if (hasNonUser || distinctUserMsgId) {
-            if (currentTurn && currentTurn.status === "running") {
+            this.flushPendingDeltas(st.sessionId);
+            const flushedTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+            if (flushedTurn && flushedTurn.status === "running") {
               const isReplay = Boolean(st.hydrating);
               this.engine.upsertTurn(
                 st.sessionId,
                 {
-                  ...currentTurn,
+                  ...flushedTurn,
                   status: "completed",
                   ended_at: isReplay && st.hydratingUpdatedAt ? st.hydratingUpdatedAt : new Date().toISOString(),
                 },
@@ -1283,10 +1432,9 @@ export class AcpAgentAdapter implements AapHandler {
 
         const acc = this.ensureTurnAccumulator(st, slotId);
         if (!update.messageId) acc.sawUnstableIds = true;
-        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
         const targetId = update.messageId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
         acc.activeUserItemId = targetId;
-        const existing = turn.items.find((it) => it.id === targetId);
+        const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
 
         if (existing && existing.type === "user") {
           const mergedParts = [...existing.parts];
@@ -1296,7 +1444,7 @@ export class AcpAgentAdapter implements AapHandler {
           } else {
             mergedParts.push(part);
           }
-          this.engine.upsertItem(
+          this.queueDeltaItem(
             st.sessionId,
             acc.turnId,
             {
@@ -1304,13 +1452,18 @@ export class AcpAgentAdapter implements AapHandler {
               ...(update.messageId ? { stable_id: update.messageId } : {}),
               parts: mergedParts,
             },
-            { slotId },
+            slotId,
           );
         } else {
           const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-          const uniqueId = pickUniqueTurnItemId(turn, targetId, `usr_${acc.turnId}`, seq);
+          const uniqueId = pickUniqueTurnItemId(
+            (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
+            targetId,
+            `usr_${acc.turnId}`,
+            seq,
+          );
           acc.activeUserItemId = uniqueId;
-          this.engine.upsertItem(
+          this.queueDeltaItem(
             st.sessionId,
             acc.turnId,
             {
@@ -1320,7 +1473,7 @@ export class AcpAgentAdapter implements AapHandler {
               type: "user",
               parts: [part],
             },
-            { slotId },
+            slotId,
           );
         }
         break;
@@ -1336,8 +1489,7 @@ export class AcpAgentAdapter implements AapHandler {
           ? acc.activeMessageByAcpId.get(update.messageId)
           : acc.activeMessageItemId;
 
-        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
-        const existing = itemId ? turn.items.find((it) => it.id === itemId) : undefined;
+        const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
 
         if (existing && existing.type === "message") {
           const mergedParts = [...existing.parts];
@@ -1347,7 +1499,7 @@ export class AcpAgentAdapter implements AapHandler {
           } else {
             mergedParts.push(part);
           }
-          this.engine.upsertItem(
+          this.queueDeltaItem(
             st.sessionId,
             acc.turnId,
             {
@@ -1355,14 +1507,19 @@ export class AcpAgentAdapter implements AapHandler {
               ...(update.messageId ? { stable_id: update.messageId } : {}),
               parts: mergedParts,
             },
-            { slotId },
+            slotId,
           );
         } else {
           const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-          itemId = pickUniqueTurnItemId(turn, update.messageId, `msg_${acc.turnId}`, seq);
+          itemId = pickUniqueTurnItemId(
+            (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
+            update.messageId,
+            `msg_${acc.turnId}`,
+            seq,
+          );
           if (update.messageId) acc.activeMessageByAcpId.set(update.messageId, itemId);
           acc.activeMessageItemId = itemId;
-          this.engine.upsertItem(
+          this.queueDeltaItem(
             st.sessionId,
             acc.turnId,
             {
@@ -1372,7 +1529,7 @@ export class AcpAgentAdapter implements AapHandler {
               type: "message",
               parts: [part],
             },
-            { slotId },
+            slotId,
           );
         }
         break;
@@ -1386,11 +1543,10 @@ export class AcpAgentAdapter implements AapHandler {
         let itemId = update.messageId
           ? acc.activeThoughtByAcpId.get(update.messageId)
           : acc.activeThoughtItemId;
-        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
-        const existing = itemId ? turn.items.find((it) => it.id === itemId) : undefined;
+        const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
 
         if (existing && existing.type === "thinking") {
-          this.engine.upsertItem(
+          this.queueDeltaItem(
             st.sessionId,
             acc.turnId,
             {
@@ -1398,14 +1554,19 @@ export class AcpAgentAdapter implements AapHandler {
               ...(update.messageId ? { stable_id: update.messageId } : {}),
               text: existing.text + update.content.text,
             },
-            { slotId },
+            slotId,
           );
         } else {
           const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-          itemId = pickUniqueTurnItemId(turn, update.messageId, `thk_${acc.turnId}`, seq);
+          itemId = pickUniqueTurnItemId(
+            (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
+            update.messageId,
+            `thk_${acc.turnId}`,
+            seq,
+          );
           if (update.messageId) acc.activeThoughtByAcpId.set(update.messageId, itemId);
           acc.activeThoughtItemId = itemId;
-          this.engine.upsertItem(
+          this.queueDeltaItem(
             st.sessionId,
             acc.turnId,
             {
@@ -1415,7 +1576,7 @@ export class AcpAgentAdapter implements AapHandler {
               type: "thinking",
               text: update.content.text,
             },
-            { slotId },
+            slotId,
           );
         }
         break;
@@ -1428,9 +1589,8 @@ export class AcpAgentAdapter implements AapHandler {
         acc.activeMessageItemId = undefined;
         acc.activeThoughtItemId = undefined;
 
-        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
         const mappedToolId = acc.activeToolByAcpId.get(update.toolCallId) ?? update.toolCallId;
-        const directExisting = turn.items.find((it) => it.id === mappedToolId);
+        const directExisting = this.getTurnItem(st.sessionId, acc.turnId, mappedToolId, slotId);
         const existingTool = directExisting?.type === "tool" ? directExisting : undefined;
         let toolItemId = mappedToolId;
         let seq: number;
@@ -1438,7 +1598,12 @@ export class AcpAgentAdapter implements AapHandler {
           seq = existingTool.seq;
         } else {
           seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-          toolItemId = pickUniqueTurnItemId(turn, update.toolCallId, `tool_${acc.turnId}`, seq);
+          toolItemId = pickUniqueTurnItemId(
+            (id) => this.hasTurnItem(st.sessionId, acc.turnId, id, slotId),
+            update.toolCallId,
+            `tool_${acc.turnId}`,
+            seq,
+          );
           acc.activeToolByAcpId.set(update.toolCallId, toolItemId);
         }
         let nextTool = {
@@ -1467,6 +1632,7 @@ export class AcpAgentAdapter implements AapHandler {
           term.toolCallId = toolItemId;
           term.turnId = acc.turnId;
           term.slotId = slotId;
+          this.dirtyTerminals.delete(`${st.sessionId}\u0000${tid}`);
           if (nextTool.output === undefined) {
             const termOut = formatTerminalOutput(term);
             if (termOut !== undefined) {
@@ -1475,7 +1641,17 @@ export class AcpAgentAdapter implements AapHandler {
           }
         }
 
-        this.engine.upsertItem(st.sessionId, acc.turnId, nextTool, { slotId });
+        const isIncrementalToolProgress =
+          existingTool !== undefined &&
+          nextTool.status === existingTool.status &&
+          (nextTool.status === "pending" || nextTool.status === "in_progress");
+        if (isIncrementalToolProgress) {
+          this.queueDeltaItem(st.sessionId, acc.turnId, nextTool, slotId);
+        } else {
+          this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, toolItemId, slotId));
+          this.flushPendingDeltas(st.sessionId, slotId);
+          this.engine.upsertItem(st.sessionId, acc.turnId, nextTool, { slotId });
+        }
         break;
       }
 
@@ -1494,27 +1670,19 @@ export class AcpAgentAdapter implements AapHandler {
           if (update.exitStatus.exitCode !== undefined) term.exitCode = update.exitStatus.exitCode;
           if (update.exitStatus.signal !== undefined) term.signal = update.exitStatus.signal;
         }
-        const termOut = formatTerminalOutput(term);
-        if (termOut === undefined) return;
 
-        const targetToolId = term.toolCallId ?? update.terminalId;
         const targetSlotId = term.slotId ?? slotId;
-        const targetTurnId =
-          term.turnId ?? (targetSlotId ? st.subagentTurns.get(targetSlotId)?.turnId : st.activeTurn?.turnId);
-        if (!targetTurnId) return;
-
-        const turn = this.engine.getTurn(st.sessionId, targetTurnId, targetSlotId);
-        const existing = turn?.items.find((it) => it.id === targetToolId);
-        if (existing && existing.type === "tool") {
-          this.engine.upsertItem(
-            st.sessionId,
-            targetTurnId,
-            {
-              ...existing,
-              output: termOut,
-            },
-            { slotId: targetSlotId },
-          );
+        this.dirtyTerminals.set(`${st.sessionId}\u0000${update.terminalId}`, {
+          sessionId: st.sessionId,
+          terminalId: update.terminalId,
+          st,
+          term,
+          fallbackSlotId: slotId,
+        });
+        if (update.exitStatus) {
+          this.flushPendingDeltas(st.sessionId, targetSlotId);
+        } else {
+          this.scheduleFlush();
         }
         break;
       }
@@ -1569,6 +1737,7 @@ export class AcpAgentAdapter implements AapHandler {
           );
         }
         if (!slotId && st.activeTurn) {
+          this.flushPendingDeltas(st.sessionId);
           const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
           const refId = `slotref_${planId}`;
           if (turn && !turn.items.some((it) => it.id === refId)) {
@@ -1696,6 +1865,7 @@ export class AcpAgentAdapter implements AapHandler {
         });
 
         if (status !== "running") {
+          this.flushPendingDeltas(st.sessionId, subId);
           const subAcc = st.subagentTurns.get(subId);
           if (subAcc) {
             const subTurn = this.engine.getTurn(st.sessionId, subAcc.turnId, subId);
@@ -1720,6 +1890,7 @@ export class AcpAgentAdapter implements AapHandler {
         const rawState = update.state ?? update.status;
         if (slotId) {
           if (rawState === "idle" || rawState === "completed" || rawState === "error") {
+            this.flushPendingDeltas(st.sessionId, slotId);
             const subAcc = st.subagentTurns.get(slotId);
             if (subAcc) {
               const subTurn = this.engine.getTurn(st.sessionId, subAcc.turnId, slotId);
@@ -1766,6 +1937,7 @@ export class AcpAgentAdapter implements AapHandler {
     st: ManagedSessionState,
     outcome: { stopReason?: string; error?: { code: string; message: string; retryable: boolean } },
   ): void {
+    this.flushPendingDeltas(st.sessionId);
     if (st.activeTurn) {
       const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
       if (turn && turn.status === "running") {
@@ -1827,6 +1999,7 @@ export class AcpAgentAdapter implements AapHandler {
         return { outcome: { outcome: "cancelled" } };
       }
 
+      this.flushPendingDeltas(targetSessionId);
       const interactionId = `int_${randomUUID()}`;
       const interaction = mapPermissionRequestToInteraction(interactionId, params, {
         slotId,
@@ -1872,6 +2045,7 @@ export class AcpAgentAdapter implements AapHandler {
         return { action: "cancel" };
       }
 
+      this.flushPendingDeltas(targetSessionId);
       const interactionId = params.elicitationId ?? `elic_${randomUUID()}`;
       const interaction = mapElicitationToInteraction(interactionId, params, {
         slotId,
@@ -2120,6 +2294,7 @@ export class AcpAgentAdapter implements AapHandler {
 
   async deleteSession(params: { session_id: ID }, ctx: CallOptions): Promise<{ ok: true }> {
     await this.driver.deleteSession(params.session_id, ctx.signal);
+    this.discardPendingDeltas(params.session_id);
     this.managedSessions.delete(params.session_id);
     if (this.engine.hasSession(params.session_id)) {
       this.engine.deleteSession(params.session_id);
@@ -2182,6 +2357,7 @@ export class AcpAgentAdapter implements AapHandler {
     for (const slot of this.engine.getSnapshot(st.sessionId, 0).slots) {
       this.engine.deleteSlot(st.sessionId, slot.id);
     }
+    this.discardPendingDeltas(st.sessionId);
     st.hydrated = false;
     st.resumed = false;
     st.activeTurn = null;
@@ -2197,6 +2373,7 @@ export class AcpAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<Snapshot> {
     await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(params.session_id);
     return this.engine.getSnapshot(params.session_id, params.max_turns, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2208,6 +2385,7 @@ export class AcpAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<TimelineSlice> {
     await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(params.session_id, params.slot_id);
     return this.engine.getTimeline(params);
   }
 
@@ -2216,6 +2394,7 @@ export class AcpAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): AsyncIterable<WatchEvent> {
     await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(params.session_id);
     yield* this.engine.watchSession(params.session_id, params.max_turns, ctx.signal, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2378,6 +2557,7 @@ export class AcpAgentAdapter implements AapHandler {
         } catch (err) {
           throw acpErrorToAapError(err);
         }
+        this.flushPendingDeltas(params.session_id);
         const itemSeq = this.engine.allocateItemSeq(params.session_id, st.activeTurn.turnId);
         const steerItemId = `usr_steer_${st.activeTurn.turnId}_${itemSeq}`;
         st.activeTurn.pendingLiveUserEchoItemIds.push(steerItemId);
@@ -2457,6 +2637,7 @@ export class AcpAgentAdapter implements AapHandler {
   }
 
   async interrupt(params: { session_id: ID; slot_id?: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    this.flushPendingDeltas(params.session_id, params.slot_id);
     if (params.slot_id) {
       this.driver.cancelTurn(params.slot_id);
       return { ok: true };
@@ -2582,6 +2763,7 @@ export class AcpAgentAdapter implements AapHandler {
 
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot> {
     await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(params.session_id, params.slot_id);
     return this.engine.getSlotSnapshot(params.session_id, params.slot_id, params.max_turns);
   }
 
@@ -2590,10 +2772,13 @@ export class AcpAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): AsyncIterable<SlotWatchEvent> {
     await this.ensureHydrated(params.session_id, ctx.signal);
+    this.flushPendingDeltas(params.session_id, params.slot_id);
     yield* this.engine.watchSlot(params.session_id, params.slot_id, params.max_turns, ctx.signal);
   }
 
   async close(): Promise<void> {
+    this.flushPendingDeltas();
+    this.discardPendingDeltas();
     if (this.draftSession) {
       const draft = this.draftSession;
       this.draftSession = null;
