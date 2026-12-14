@@ -870,6 +870,10 @@ export interface TranscriptCheckpoint {
   followingUserText?: string;
   createdAt?: string;
   summary?: string;
+  /** Raw Antigravity transcript step status (e.g. `DONE`, `ERROR`, `CANCELED`, `INTERRUPTED`). */
+  status?: string;
+  /** Approximate pre-compaction context tokens recorded on the checkpoint step (`input_tokens + cache_read_tokens`). */
+  preTokens?: number;
 }
 
 export interface ParsedTranscriptResult {
@@ -1234,6 +1238,110 @@ export function hasTranscriptFileSync(
   return false;
 }
 
+export function resolveTranscriptPathSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): string | null {
+  for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
+    if (existsSync(transcriptPath)) return transcriptPath;
+  }
+  return null;
+}
+
+export function readTranscriptFileSizeSync(transcriptPath: string | null): number {
+  if (!transcriptPath) return 0;
+  try {
+    return statSync(transcriptPath).size;
+  } catch {
+    return 0;
+  }
+}
+
+function checkpointPreTokens(step: TranscriptStep): number | undefined {
+  const input = typeof step.input_tokens === "number" && Number.isFinite(step.input_tokens) ? Math.max(0, Math.trunc(step.input_tokens)) : 0;
+  const cached =
+    typeof step.cache_read_tokens === "number" && Number.isFinite(step.cache_read_tokens)
+      ? Math.max(0, Math.trunc(step.cache_read_tokens))
+      : 0;
+  const total = input + cached;
+  return total > 0 ? total : undefined;
+}
+
+/**
+ * Incrementally reads newly appended newline-terminated `CHECKPOINT` steps from `transcript.jsonl`
+ * starting at `fromOffset` bytes. Avoids re-reading multi-megabyte transcripts during live turns.
+ */
+export async function readTranscriptCheckpointsTail(
+  transcriptPath: string,
+  fromOffset: number,
+  fallbackTimestamp = new Date().toISOString(),
+): Promise<{ nextOffset: number; checkpoints: TranscriptCheckpoint[] }> {
+  let fileSize = 0;
+  try {
+    const st = await fs.stat(transcriptPath);
+    fileSize = st.size;
+  } catch {
+    return { nextOffset: fromOffset, checkpoints: [] };
+  }
+  const start = fileSize < fromOffset ? 0 : Math.max(0, fromOffset);
+  if (fileSize <= start) {
+    return { nextOffset: start, checkpoints: [] };
+  }
+
+  const MAX_TAIL_CHUNK = 4 * 1024 * 1024;
+  const toRead = Math.min(fileSize - start, MAX_TAIL_CHUNK);
+  const fh = await fs.open(transcriptPath, "r");
+  let bytesRead = 0;
+  const buf = Buffer.allocUnsafe(toRead);
+  try {
+    const res = await fh.read(buf, 0, toRead, start);
+    bytesRead = res.bytesRead;
+  } finally {
+    await fh.close();
+  }
+  if (bytesRead <= 0) {
+    return { nextOffset: start, checkpoints: [] };
+  }
+
+  const slice = buf.subarray(0, bytesRead);
+  const lastNewline = slice.lastIndexOf(0x0a);
+  if (lastNewline < 0) {
+    // Line is still being flushed; wait until newline arrives.
+    return { nextOffset: start, checkpoints: [] };
+  }
+
+  const chunk = slice.subarray(0, lastNewline).toString("utf8");
+  const nextOffset = start + lastNewline + 1;
+  const checkpoints: TranscriptCheckpoint[] = [];
+  for (const rawLine of chunk.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('"CHECKPOINT"')) continue;
+    let step: TranscriptStep;
+    try {
+      step = JSON.parse(line) as TranscriptStep;
+    } catch {
+      continue;
+    }
+    if (step.type !== "CHECKPOINT") continue;
+    const ts = typeof step.created_at === "string" && step.created_at ? step.created_at : fallbackTimestamp;
+    const stepIdx = typeof step.step_index === "number" ? step.step_index : checkpoints.length;
+    const summary = extractAgyCompactionSummary(step.content);
+    const status = typeof step.status === "string" && step.status.trim() ? step.status.trim().toUpperCase() : undefined;
+    const preTokens = checkpointPreTokens(step);
+    checkpoints.push({
+      stepIndex: stepIdx,
+      userTurnIndex: -1,
+      createdAt: ts,
+      ...(summary ? { summary } : {}),
+      ...(status ? { status } : {}),
+      ...(preTokens !== undefined ? { preTokens } : {}),
+    });
+  }
+  return { nextOffset, checkpoints };
+}
+
 export interface ParsedTranscriptMetadata {
   subagents: DiscoveredSubagentRef[];
   checkpoints: TranscriptCheckpoint[];
@@ -1362,12 +1470,16 @@ export function parseTranscriptMetadataJsonl(
       const ts = typeof step.created_at === "string" && step.created_at ? step.created_at : fallbackTimestamp;
       const stepIdx = typeof step.step_index === "number" ? step.step_index : checkpoints.length;
       const summary = extractAgyCompactionSummary(step.content);
+      const status = typeof step.status === "string" && step.status.trim() ? step.status.trim().toUpperCase() : undefined;
+      const preTokens = checkpointPreTokens(step);
       checkpoints.push({
         stepIndex: stepIdx,
         userTurnIndex,
         ...(lastUserText !== undefined ? { precedingUserText: lastUserText } : {}),
         createdAt: ts,
         ...(summary ? { summary } : {}),
+        ...(status ? { status } : {}),
+        ...(preTokens !== undefined ? { preTokens } : {}),
       });
       continue;
     }

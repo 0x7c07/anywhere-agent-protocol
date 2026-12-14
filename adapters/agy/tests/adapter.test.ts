@@ -1198,13 +1198,15 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
 
     await adapter.runCommand({ session_id: s1, command_id: "compact" }, ctx);
 
-    // While compacting, the running turn must already have a compaction notice.
+    // While compacting, the running turn must already have a compaction notice with explicit running status.
     const during = await adapter.getSnapshot({ session_id: s1 }, ctx);
     assert.equal(during.session.status, "running");
     const runningTurn = during.turns.at(-1);
     assert.ok(runningTurn);
     const runningNotice = runningTurn.items.find((it) => it.type === "notice" && it.kind === "compaction");
-    assert.ok(runningNotice, "compaction notice should appear while /compact is running");
+    assert.ok(runningNotice && runningNotice.type === "notice", "compaction notice should appear while /compact is running");
+    assert.equal(runningNotice.ext?.["aap/status"], "running");
+    assert.equal(runningNotice.ext?.["aap/compaction_trigger"], "manual");
 
     // Simulate Antigravity writing CHECKPOINT to transcript.jsonl, updating usage, and settling prompt.
     const transcriptFile = path.join(geminiDir, "antigravity-cli", "brain", s1, ".system_generated", "logs", "transcript.jsonl");
@@ -1242,8 +1244,156 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
     assert.equal(completedTurn.status, "completed");
     const notice = completedTurn.items.find((it) => it.type === "notice" && it.kind === "compaction");
     assert.ok(notice && notice.type === "notice");
+    assert.equal(notice.ext?.["aap/status"], "completed");
+    assert.equal(notice.ext?.["aap/compaction_trigger"], "manual");
     assert.equal(notice.detail, "1. Task completed\n2. Ready for next prompt");
     assert.deepEqual(notice.ext?.["aa/compaction"], { tokens_before: 145000, tokens_after: 18000 });
+  });
+
+  it("detects live auto-compaction mid-turn from transcript.jsonl and usage_update without requiring reload", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const s1 = (await adapter.createSession({ cwd, title: "Auto Compact Live" }, ctx)).session.id;
+    const peer = fake.peerFor("antigravity-cli");
+
+    peer.notify("session/update", {
+      sessionId: s1,
+      update: { sessionUpdate: "usage_update", used: 180000, size: 1000000 },
+    });
+
+    const transcriptFile = path.join(geminiDir, "antigravity-cli", "brain", s1, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(path.dirname(transcriptFile), { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      transcriptFile,
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: nowIso, content: "<USER_REQUEST>\nKeep going\n</USER_REQUEST>" }) + "\n",
+    );
+
+    let release!: (value: unknown) => void;
+    peer.promptHandler = () => new Promise((resolve) => (release = resolve));
+
+    await adapter.send({ session_id: s1, client_msg_id: "m_auto_1", parts: [{ type: "text", text: "Keep going" }] }, ctx);
+
+    // Mid-turn auto-compaction writes CHECKPOINT to transcript.jsonl and emits a lower usage_update while turn is still running.
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: nowIso, content: "<USER_REQUEST>\nKeep going\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 2,
+          type: "CHECKPOINT",
+          status: "DONE",
+          created_at: nowIso,
+          input_tokens: 5000,
+          cache_read_tokens: 175000,
+          content: "# Resuming from a compaction\n\n<summary>\nAuto-compacted live summary.\n</summary>",
+        }),
+      ].join("\n") + "\n",
+    );
+    peer.notify("session/update", {
+      sessionId: s1,
+      update: { sessionUpdate: "usage_update", used: 16000, size: 1000000 },
+    });
+
+    // Compaction notice must appear LIVE while the turn is STILL running (before prompt resolves!).
+    const midTurnSnap = await waitFor(
+      () => adapter.getSnapshot({ session_id: s1 }, ctx),
+      (snap: Snapshot) => {
+        const turn = snap.turns.at(-1);
+        const notice = turn?.items.find((it) => it.type === "notice" && it.kind === "compaction");
+        return turn?.status === "running" && notice?.type === "notice" && Boolean(notice.detail);
+      },
+      "live auto-compaction card injected mid-turn",
+    );
+    const liveNotice = midTurnSnap.turns.at(-1)!.items.find((it) => it.type === "notice" && it.kind === "compaction")!;
+    assert.ok(liveNotice.type === "notice");
+    assert.equal(liveNotice.ext?.["aap/status"], "completed");
+    assert.equal(liveNotice.ext?.["aap/compaction_trigger"], "auto");
+    assert.equal(liveNotice.detail, "Auto-compacted live summary.");
+    assert.deepEqual(liveNotice.ext?.["aa/compaction"], { tokens_before: 180000, tokens_after: 16000 });
+
+    peer.update(s1, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Resumed after compaction." } });
+    release({ stopReason: "end_turn" });
+
+    const doneSnap = await waitFor(
+      () => adapter.getSnapshot({ session_id: s1 }, ctx),
+      (snap: Snapshot) => snap.session.status === "idle",
+      "turn completed after auto-compaction",
+    );
+    const allCompactions = doneSnap.turns.at(-1)!.items.filter((it) => it.type === "notice" && it.kind === "compaction");
+    assert.equal(allCompactions.length, 1, "must not duplicate auto-compaction notice on turn finish");
+  });
+
+  it("handles steered /compact interrupt settlement and forward-compatible ACP compaction status events", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const s1 = (await adapter.createSession({ cwd, title: "Steer & Forward Compat" }, ctx)).session.id;
+    const peer = fake.peerFor("antigravity-cli");
+
+    let releaseFirst!: (value: unknown) => void;
+    let promptCalls = 0;
+    peer.promptHandler = () => {
+      promptCalls += 1;
+      return new Promise((resolve) => {
+        if (promptCalls === 1) releaseFirst = resolve;
+      });
+    };
+
+    // 1) Steered /compact emits explicit running status and settles to cancelled on interrupt.
+    await adapter.send({ session_id: s1, client_msg_id: "m1", parts: [{ type: "text", text: "Work" }] }, ctx);
+    await adapter.send(
+      { session_id: s1, client_msg_id: "m2", delivery: "steer", parts: [{ type: "text", text: "/compact" }] },
+      ctx,
+    );
+    const duringSteer = await adapter.getSnapshot({ session_id: s1 }, ctx);
+    const steerNotice = duringSteer.turns.at(-1)!.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    assert.ok(steerNotice && steerNotice.type === "notice");
+    assert.equal(steerNotice.ext?.["aap/status"], "running");
+    assert.equal(steerNotice.ext?.["aap/compaction_trigger"], "manual");
+
+    await adapter.interrupt({ session_id: s1 }, ctx);
+    const afterInterrupt = await adapter.getSnapshot({ session_id: s1 }, ctx);
+    const cancelledNotice = afterInterrupt.turns.at(-1)!.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    assert.ok(cancelledNotice && cancelledNotice.type === "notice");
+    assert.equal(cancelledNotice.ext?.["aap/status"], "cancelled");
+
+    // 2) Forward-compatible ACP compaction event (running -> completed) updates in place.
+    let releaseSecond!: (value: unknown) => void;
+    peer.promptHandler = () => new Promise((resolve) => (releaseSecond = resolve));
+    await adapter.send({ session_id: s1, client_msg_id: "m3", parts: [{ type: "text", text: "Next" }] }, ctx);
+    peer.notify("session/update", {
+      sessionId: s1,
+      update: { sessionUpdate: "compaction", status: "running", trigger: "auto", tokensBefore: 200000 },
+    });
+    const whileCompact = await adapter.getSnapshot({ session_id: s1 }, ctx);
+    const acpRunning = whileCompact.turns.at(-1)!.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    assert.ok(acpRunning && acpRunning.type === "notice");
+    assert.equal(acpRunning.ext?.["aap/status"], "running");
+    assert.equal(acpRunning.ext?.["aap/compaction_trigger"], "auto");
+
+    peer.notify("session/update", {
+      sessionId: s1,
+      update: {
+        sessionUpdate: "compaction",
+        status: "completed",
+        trigger: "auto",
+        tokensBefore: 200000,
+        tokensAfter: 14000,
+        summary: "ACP live summary",
+      },
+    });
+    releaseSecond({ stopReason: "end_turn" });
+    releaseFirst({ stopReason: "cancelled" });
+
+    const finalSnap = await waitFor(
+      () => adapter.getSnapshot({ session_id: s1 }, ctx),
+      (snap: Snapshot) => snap.session.status === "idle",
+      "ACP compaction turn done",
+    );
+    const notices = finalSnap.turns.at(-1)!.items.filter((it) => it.type === "notice" && it.kind === "compaction");
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0]!.type === "notice");
+    assert.equal(notices[0]!.ext?.["aap/status"], "completed");
+    assert.equal(notices[0]!.detail, "ACP live summary");
+    assert.deepEqual(notices[0]!.ext?.["aa/compaction"], { tokens_before: 200000, tokens_after: 14000 });
   });
 
   it("splits replayed /compact turns on session/load and re-attaches CHECKPOINT compaction summaries from transcript", async () => {
