@@ -1003,6 +1003,24 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
     assert.equal(resolveClaudeCodeExecutable(ps1Shim, { platform: 'win32' }), undefined);
     assert.equal(resolveClaudeCodeExecutable(cliJs, { platform: 'win32' }), cliJs);
     assert.equal(resolveClaudeCodeExecutable(posixShim, { platform: 'darwin' }), posixShim);
+
+    // Newer @anthropic-ai/claude-code ships a native bin/claude.exe behind claude.cmd (no cli.js).
+    const nativeDir = mkdtempSync(path.join(os.tmpdir(), 'claude-win-native-shim-'));
+    cleanups.push(() => rmSync(nativeDir, { recursive: true, force: true }));
+    const npmNativeExe = path.join(nativeDir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    mkdirSync(path.dirname(npmNativeExe), { recursive: true });
+    writeFileSync(npmNativeExe, 'MZ', 'utf8');
+    const nativeCmdShim = path.join(nativeDir, 'claude.cmd');
+    writeFileSync(
+      nativeCmdShim,
+      '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n',
+      'utf8',
+    );
+    const nativePosixShim = path.join(nativeDir, 'claude');
+    writeFileSync(nativePosixShim, '#!/bin/sh\nexec "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe" "$@"\n', 'utf8');
+
+    assert.equal(resolveClaudeCodeExecutable(nativeCmdShim, { platform: 'win32' }), npmNativeExe);
+    assert.equal(resolveClaudeCodeExecutable(nativePosixShim, { platform: 'win32' }), npmNativeExe);
   });
 });
 
