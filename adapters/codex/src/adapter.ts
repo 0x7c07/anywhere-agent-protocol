@@ -56,6 +56,49 @@ import {
 } from "./mapper.js";
 import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
+const AA_ATTACHMENT_PREVIEW_RE =
+  /@(?:\/|~\/|[A-Za-z]:[/\\])[^\r\n@]*?[/\\]attachments[/\\](?:[^/\\\s@]+[/\\])?[0-9a-z]{4,14}-[0-9a-f]{12}-((?:[^\s@]+?\.[A-Za-z0-9]{1,10})(?=\s|@|$|[^\x00-\x7F])|[^\s@]+)/gu;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function attachmentBaseName(filePath: string): string {
+  const leaf = filePath.split(/[/\\]/u).pop() ?? "";
+  return leaf.replace(/^[0-9a-z]{4,14}-[0-9a-f]{12}-/iu, "");
+}
+
+function sanitizePreviewTitle(preview: string, cwd?: string): string {
+  const attachmentNames: string[] = [];
+  let cleaned = preview.replace(AA_ATTACHMENT_PREVIEW_RE, (_match, origName: string) => {
+    const trimmed = origName.trim();
+    if (trimmed) attachmentNames.push(trimmed);
+    return " ";
+  });
+
+  const normCwd = cwd?.trim().replace(/[/\\]+$/u, "");
+  if (normCwd) {
+    const cwdPrefixRe = new RegExp(`@${escapeRegExp(normCwd)}[/\\\\]`, "gu");
+    cleaned = cleaned.replace(cwdPrefixRe, "@");
+  }
+
+  cleaned = cleaned.replace(/\s+/gu, " ").trim();
+  if (cleaned) return cleaned;
+  return attachmentNames[0] ?? "";
+}
+
+function isRawPathTitle(title: string, cwd?: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed) return false;
+  if (/[/\\]\.agents-anywhere[/\\]attachments[/\\]/iu.test(trimmed)) return true;
+  const unprefixed = trimmed.replace(/^@/u, "").replace(/[/\\]+$/u, "");
+  const normCwd = cwd?.trim().replace(/[/\\]+$/u, "");
+  if (normCwd && (unprefixed === normCwd || unprefixed.startsWith(`${normCwd}/`) || unprefixed.startsWith(`${normCwd}\\`))) {
+    return true;
+  }
+  return /^@?(?:~\/|[A-Za-z]:[/\\]|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|mnt|root)\/)\S*$/u.test(trimmed);
+}
+
 export interface CodexAdapterOptions {
   /** Hosts opt in to one extra model sample for new unnamed sessions. Rechecked before applying the result. */
   shouldAutoTitle?: (sessionId: ID) => boolean;
@@ -1039,6 +1082,19 @@ export class CodexAdapter implements AapHandler {
     return one.length > max ? `${one.slice(0, max - 1)}…` : one;
   }
 
+  protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd?: string): string | undefined;
+  protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd: string | undefined, fallback: string): string;
+  protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd?: string, fallback?: string): string | undefined {
+    if (typeof thread.name === "string" && thread.name.trim()) {
+      return this.clipText(thread.name, 80);
+    }
+    if (typeof thread.preview === "string" && thread.preview.trim()) {
+      const sanitized = sanitizePreviewTitle(thread.preview, cwd);
+      if (sanitized) return this.clipText(sanitized, 80);
+    }
+    return fallback;
+  }
+
   protected newState(id: ID, cwd: string, exists: boolean, resumed = false, lockedByOtherWriter = false): SessionState {
     const st: SessionState = {
       id,
@@ -1076,10 +1132,10 @@ export class CodexAdapter implements AapHandler {
     }
     if (!st.model && typeof thread.model === "string" && thread.model) st.model = thread.model;
     if (!st.effort && typeof thread.reasoningEffort === "string" && thread.reasoningEffort) st.effort = thread.reasoningEffort;
-    const rawTitle = thread.name || thread.preview;
     if (thread.name) st.autoTitle = undefined;
-    if (typeof rawTitle === "string" && rawTitle.trim()) {
-      patch.title = this.clipText(rawTitle, 80);
+    const resolvedTitle = this.threadTitle(thread, st.cwd);
+    if (resolvedTitle) {
+      patch.title = resolvedTitle;
     }
     const activityIso = this.threadActivityIso(thread);
     if (activityIso !== undefined) {
@@ -1184,12 +1240,13 @@ export class CodexAdapter implements AapHandler {
   protected sessionFromThread(t: any, st: SessionState): Session {
     const createdAt = this.toIso(t.createdAt ?? t.created);
     const updatedAt = this.threadActivityIso(t) ?? createdAt;
+    const cwd = t.cwd ? canonicalCwd(String(t.cwd)) : st.cwd;
     return {
       id: String(t.id),
       agent: this.agentRef(),
       native_session_id: String(t.id),
-      title: this.clipText(String(t.name || t.preview || "Untitled"), 80),
-      cwd: t.cwd ? canonicalCwd(String(t.cwd)) : st.cwd,
+      title: this.threadTitle(t, cwd, "Untitled"),
+      cwd,
       ...(t.gitInfo?.branch ? { branch: String(t.gitInfo.branch) } : {}),
       status: "idle",
       created_at: createdAt,
@@ -1267,8 +1324,11 @@ export class CodexAdapter implements AapHandler {
             known.exists = true;
             if (t.name) known.autoTitle = undefined;
             if (known.turn) continue;
-            const title = this.clipText(String(t.name || t.preview || "Untitled"), 80);
             const cur = this.engine.getSession(known.id);
+            const title =
+              !t.name && known.autoTitle === "sampling"
+                ? cur.title
+                : this.threadTitle(t, t.cwd ? canonicalCwd(String(t.cwd)) : known.cwd, "Untitled");
             const nextUpdatedAt = this.threadActivityIso(t) ?? cur.updated_at;
             if (cur.title !== title || cur.updated_at !== nextUpdatedAt) {
               this.engine.updateSession(known.id, (prev) => ({ ...prev, title, updated_at: nextUpdatedAt }));
@@ -2165,7 +2225,13 @@ export class CodexAdapter implements AapHandler {
     const input: unknown[] = [];
     if (command) input.push({ type: "text", text: formatSlashCommandLine(command), text_elements: [] });
     const imageExts = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
-    for (const p of parts) {
+    // Place user text/snippets/file_refs before attachments so Codex's thread.preview starts with the user's message
+    // and never glues a leading `@<attachment-path>` onto user text without whitespace.
+    const ordered = [
+      ...parts.filter((p) => p.type !== "attachment"),
+      ...parts.filter((p) => p.type === "attachment"),
+    ];
+    for (const p of ordered) {
       if (p.type === "text") {
         if (p.text) input.push({ type: "text", text: p.text, text_elements: [] });
       } else if (p.type === "snippet") {
@@ -2297,7 +2363,13 @@ export class CodexAdapter implements AapHandler {
       parts,
     });
     const text = parts.map((p) => (p.type === "text" ? p.text : "")).join(" ");
-    const title = this.engine.getSession(st.id).title === "New conversation" && text.trim() ? this.clipText(text, 60) : undefined;
+    const firstAttachment = parts.find((p) => p.type === "attachment");
+    const attachmentLabel =
+      firstAttachment?.type === "attachment"
+        ? (firstAttachment.name?.trim() || attachmentBaseName(firstAttachment.path))
+        : "";
+    const previewSeed = text.trim() || attachmentLabel;
+    const title = this.engine.getSession(st.id).title === "New conversation" && previewSeed ? this.clipText(previewSeed, 60) : undefined;
     this.syncHeader(st, title ? { title } : {});
     return { outcome: "started", turn_id: turnId, item_id: itemId };
   }
@@ -2423,11 +2495,11 @@ export class CodexAdapter implements AapHandler {
         expectedTurnId: turnId,
         disableMcp: true,
         prompt: "Write a concise conversation title describing the user's main task in the language of their request. " +
-          "Return only the title, one line under 60 characters, without quotes or Markdown. Never call tools or include secrets.",
+          "Return only the title, one line under 60 characters, without quotes or Markdown. Never call tools, output file or workspace paths, or include secrets.",
       });
       if (!eligible() || sample.sourceTurnId !== turnId || typeof sample.text !== "string") return;
       const title = sample.text.trim();
-      if (!title || /[\p{Cc}\u2028\u2029]/u.test(title) || Array.from(title).length > 80) return;
+      if (!title || /[\p{Cc}\u2028\u2029]/u.test(title) || Array.from(title).length > 80 || isRawPathTitle(title, st.cwd)) return;
 
       // Another client can rename the thread without a notification. Never resume a closed thread for a title.
       const { thread } = await this.rpc.request<{ thread: { name?: string | null } }>("thread/read", {
