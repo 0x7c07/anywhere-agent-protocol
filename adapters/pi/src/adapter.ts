@@ -3630,7 +3630,12 @@ export class PiAgentAdapter implements AapHandler {
       if (params.action_id === "approve") {
         pending.resolveWorker?.({ value: "approve" });
       } else if (params.action_id === "revise") {
-        const feedback = typeof params.input === "string" ? params.input.trim() : "";
+        const feedback =
+          typeof params.input === "string"
+            ? params.input.trim()
+            : params.input && typeof params.input === "object" && typeof (params.input as Record<string, unknown>).text === "string"
+              ? ((params.input as Record<string, unknown>).text as string).trim()
+              : "";
         pending.resolveWorker?.({ value: `revise\n${feedback}` });
       } else {
         pending.resolveWorker?.({ cancelled: true });
@@ -3662,7 +3667,13 @@ export class PiAgentAdapter implements AapHandler {
 
     // `input` / `editor`
     if (params.action_id === "submit") {
-      pending.resolveWorker?.({ value: typeof params.input === "string" ? params.input : "" });
+      const value =
+        typeof params.input === "string"
+          ? params.input
+          : params.input && typeof params.input === "object" && typeof (params.input as Record<string, unknown>).text === "string"
+            ? ((params.input as Record<string, unknown>).text as string)
+            : "";
+      pending.resolveWorker?.({ value });
     } else {
       pending.resolveWorker?.({ cancelled: true });
     }
