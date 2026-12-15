@@ -629,26 +629,30 @@ export function inspectPiLocalAuth(agentDir: string, env: NodeJS.ProcessEnv = pr
 
 async function detectPiVersion(executable: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   return new Promise((resolve) => {
-    const resolved = resolveWindowsSpawnCommand(executable, ["--version"], { env });
-    execFile(
-      resolved.command,
-      resolved.args,
-      {
-        env,
-        timeout: 4_000,
-        windowsHide: true,
-        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          resolve(undefined);
-          return;
-        }
-        const combined = `${stdout}\n${stderr}`.trim();
-        const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(combined);
-        resolve(match?.[1] ?? (combined.split(/\r?\n/u)[0]?.trim() || undefined));
-      },
-    );
+    try {
+      const resolved = resolveWindowsSpawnCommand(executable, ["--version"], { env });
+      execFile(
+        resolved.command,
+        resolved.args,
+        {
+          env,
+          timeout: 4_000,
+          windowsHide: true,
+          ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            resolve(undefined);
+            return;
+          }
+          const combined = `${stdout}\n${stderr}`.trim();
+          const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(combined);
+          resolve(match?.[1] ?? (combined.split(/\r?\n/u)[0]?.trim() || undefined));
+        },
+      );
+    } catch {
+      resolve(undefined);
+    }
   });
 }
 
