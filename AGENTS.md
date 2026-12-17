@@ -42,6 +42,7 @@
   1. [`spec/v0.1/`](spec/v0.1/protocol.md) 规范文档；
   2. [`packages/aap-ts/src/schema.ts`](packages/aap-ts/src/schema.ts)，并执行 `yarn schema:export` 更新 [`spec/v0.1/schema.json`](spec/v0.1/schema.json)；
   3. 受影响的传输绑定、适配器，并同步更新中英文说明文档（[README.md](README.md) 与 [README.en.md](README.en.md)）。
+- 发布说明和公告用 [writing](.agents/skills/writing/SKILL.md)，界面提示和用户帮助用 [ux-writing](.agents/skills/ux-writing/SKILL.md)，协议、SDK 与适配器文档用 [tech-writing](.agents/skills/tech-writing/SKILL.md)。
 - **文档写作准则**：面向外部阅读者聚焦阐述**协议提供什么能力、为什么设计该机制以及实现怎样的效果**；如需作取舍对比，仅与业界已知的标准或常见模式（如 ACP、LSP 双向 JSON-RPC、SSE Token Delta 流）对照，避免使用内部口语或无上下文的否定式黑话。
 - **MeshCall 契约质量**：修改 `packages/aap-ts/src/meshcall.ts` 或示例时保持 `MESHCALL_STRICT=1` 零契约告警。
 - **提交前必跑检查**：
